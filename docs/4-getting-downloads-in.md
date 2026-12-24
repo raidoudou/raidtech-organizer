@@ -21,7 +21,7 @@ in a command line. Add `--apply` to also transfer what is matched with confidenc
 
 **JDownloader** extracts archives after a download, in the folder it downloaded to: two Event Scripter
 scripts move what is finished (downloaded, or extracted) to a watched folder instead, see
-[contrib/jdownloader](../contrib/jdownloader/README.md).
+[contrib/jdownloader](https://github.com/raidoudou/raidtech-organizer/blob/raidtech/contrib/jdownloader/README.md).
 
 ### Client in another container
 
