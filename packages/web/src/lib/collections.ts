@@ -84,27 +84,15 @@ export const draftOf = (detail: Pick<CollectionDetail, 'choice' | 'name'>): Coll
 export const isValid = (draft: CollectionDraft): boolean =>
   draft.mode !== 'custom' || draft.name.trim() !== '';
 
-/** Whether applying the draft would change anything. */
-export function isChanged(draft: CollectionDraft, current: CollectionDraft): boolean {
-  return (
-    draft.mode !== current.mode ||
-    (draft.mode === 'custom' && draft.name.trim() !== current.name.trim())
-  );
-}
-
 /**
- * Whether the dialog's Apply is live. For one movie `current` is where it stands and the choice
- * must differ from it; for a selection there is no current (`undefined`) and nothing is chosen
- * until the owner picks, so any valid pick applies. `draft` is `undefined` until they pick.
+ * Whether the dialog's Apply is live: any valid choice, the one already in force included. The
+ * choice in force is the database's, and the NFO on the disk may say something else (TMDB moved
+ * the movie to another collection after it was written): the server compares each NFO with what
+ * it would write and reports the ones already right as unchanged, so applying is never harmful.
+ * `draft` is `undefined` until the owner picks (a selection has no starting choice).
  */
-export function canApply(
-  draft: CollectionDraft | undefined,
-  current: CollectionDraft | undefined,
-): boolean {
-  if (draft === undefined || !isValid(draft)) {
-    return false;
-  }
-  return current === undefined || isChanged(draft, current);
+export function canApply(draft: CollectionDraft | undefined): boolean {
+  return draft !== undefined && isValid(draft);
 }
 
 /** NFO a selection concerns: one per version of each movie (`movie.nfo` is shared, `<file>.nfo` is not). */
@@ -135,18 +123,11 @@ export function setPreview(draft: CollectionDraft, tmdb: CollectionDetail['tmdb'
   return `<set><name>${escapeXml(draft.name.trim() || '…')}</name></set>`;
 }
 
-export const collectionApi = {
-  /** Files the movies (the `id`s of the list) under the choice, and writes their NFO again. */
-  set: (libraryId: string, items: readonly string[], draft: CollectionDraft) =>
-    api.put<CollectionResult>(`/api/libraries/${libraryId}/collection`, {
-      items,
-      choice: draft.mode,
-      ...(draft.mode === 'custom' && { name: draft.name.trim() }),
-    }),
-};
-
 /** What changing a collection did, for the notice under the bar or the panel. */
 export function resultNotice(result: CollectionResult, t: Translate): string {
+  if (result.rewritten === 0 && result.kept === 0 && result.missing === 0) {
+    return t('web.collection.unchanged');
+  }
   return [
     t('web.collection.done', { rewritten: result.rewritten }),
     ...(result.kept > 0 ? [t('web.collection.kept', { kept: result.kept })] : []),
@@ -272,6 +253,9 @@ const SENDABLE: readonly SyncState[] = ['pending', 'error', 'missing'];
  * waiting for the next scan).
  */
 export function serversToSend(card: CollectionCard): readonly MediaServer[] {
+  if (!canExist(card)) {
+    return [];
+  }
   return card.servers
     .filter((server) =>
       COLLECTION_IMAGE_TYPES.some((type) => SENDABLE.includes(server.states[type].state)),
@@ -281,18 +265,27 @@ export function serversToSend(card: CollectionCard): readonly MediaServer[] {
 
 /** Whether a send would do anything for the collection: something pending, failed, or missing. */
 export const canSend = (card: CollectionCard): boolean =>
+  canExist(card) &&
   card.servers.some((server) =>
     COLLECTION_IMAGE_TYPES.some((type) => SENDABLE.includes(server.states[type].state)),
   );
 
-/** An image that can go now: chosen and not sent yet (or changed), or whose last send failed. */
+/**
+ * Plex and Jellyfin make a collection from the NFO's `<set>` only once two movies share it: with a
+ * single one there is nothing to look for, so nothing is sent. Mirrors `MIN_FILMS` of the server.
+ */
+export const MIN_FILMS = 2;
+export const canExist = (card: Pick<CollectionCard, 'held'>): boolean => card.held >= MIN_FILMS;
+
 /** TMDB's own image can be chosen for it: a collection of TMDB's with none chosen yet. */
 export const canAdopt = (card: CollectionCard): boolean =>
   COLLECTION_IMAGE_TYPES.some(
     (type) => card.images[type] === null && card.tmdbImages[type] !== null,
   );
 
+/** An image that can go now: chosen and not sent yet (or changed), or whose last send failed. */
 export const isDue = (card: CollectionCard): boolean =>
+  canExist(card) &&
   card.servers.some((server) =>
     COLLECTION_IMAGE_TYPES.some((type) =>
       (['pending', 'error'] as readonly SyncState[]).includes(server.states[type].state),
@@ -302,7 +295,11 @@ export const isDue = (card: CollectionCard): boolean =>
 /** A server has no such collection yet: nothing can be sent until it creates it. */
 export const isWaiting = (card: CollectionCard): boolean =>
   card.servers.some((server) =>
-    COLLECTION_IMAGE_TYPES.some((type) => server.states[type].state === 'missing'),
+    COLLECTION_IMAGE_TYPES.some(
+      (type) =>
+        server.states[type].state === 'missing' ||
+        (!canExist(card) && SENDABLE.includes(server.states[type].state)),
+    ),
   );
 
 /** The one state a server shows: the worst of its poster and background. */
@@ -444,8 +441,9 @@ export const collectionsApi = {
     api.post<SendTask>(`/api/libraries/${libraryId}/collections/send`, keys ? { keys } : {}),
   sendState: (libraryId: string) =>
     api.get<{ send: SendTask | null }>(`/api/libraries/${libraryId}/collections/send`),
-  rename: (libraryId: string, key: string, name: string, dryRun: boolean) =>
-    api.post<RenameResult>(`${collectionBase(libraryId, key)}/rename`, { name, dryRun }),
+  /** The NFO a rename would rewrite, counted (the rename itself is `collectionWrites.rename`). */
+  countRename: (libraryId: string, key: string, name: string) =>
+    api.post<RenameResult>(`${collectionBase(libraryId, key)}/rename`, { name, dryRun: true }),
 };
 
 /** The Films | Collections choice of a movie library, read from `?vue=`. */

@@ -1,8 +1,9 @@
 import { writeFileSync } from 'node:fs';
 import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
-import { Database } from '@kinoshelf/core';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { Database, SqliteJournal } from '@kinoshelf/core';
+import { migrated } from '../src/database.js';
 import { LogStore } from '../src/logs.js';
 import { DatabaseTasks } from '../src/database-tasks.js';
 import { imdbRatingsOf } from '../src/imdb-ratings.js';
@@ -53,6 +54,7 @@ interface Task {
     items: Record<string, unknown>[];
     left: { path: string; reason: string }[];
   } | null;
+  metadata: { batch: string | null; items: Record<string, unknown>[] } | null;
   error: { code: string } | null;
 }
 
@@ -181,6 +183,34 @@ describe('POST /api/maintenance/tidy: a run', () => {
     await finished(h, 'films');
   });
 
+  it('refuses to undo a batch while a tidy-up runs, and a tidy-up while an undo runs', async () => {
+    const { h, source } = await setup();
+    const first = await tidy(h, { library: 'films', folders: true, files: false });
+    const batch = first.folders?.batch;
+    expect(batch).toBeTruthy();
+
+    // An undo reads the disk and moves files back; a tidy-up moving folders would trip it.
+    await h.request('POST', '/api/maintenance/tidy', { library: 'films', dryRun: false });
+    const undo = await h.request('POST', `/api/batches/${String(batch)}/undo`, { dryRun: true });
+    expect(undo.statusCode).toBe(409);
+    expect(undo.json()).toEqual({ error: { code: 'batch.maintenance-running' } });
+    await finished(h, 'films');
+
+    const started = await h.request('POST', `/api/batches/${String(batch)}/undo`, { dryRun: true });
+    expect(started.statusCode).toBe(202);
+    const refused = await h.request('POST', '/api/maintenance/tidy', { library: 'films' });
+    expect(refused.statusCode).toBe(409);
+    expect(refused.json()).toEqual({ error: { code: 'maintenance.tidy-busy' } });
+    // A report only reads: it is not held back.
+    const report = await h.request('POST', '/api/maintenance/tidy', {
+      library: 'films',
+      dryRun: true,
+    });
+    expect(report.statusCode).toBe(202);
+    await finished(h, 'films');
+    expect(await exists(join(source, 'Dune (2021) - 1080p'))).toBe(false);
+  });
+
   it('refuses while a scan of the library is queued', async () => {
     const { h, source } = await setup();
     expect((await h.request('POST', '/api/libraries/films/scan')).statusCode).toBe(202);
@@ -283,6 +313,8 @@ describe('database backup and compaction', () => {
     expect(task.backup?.removed).toBe(2);
     expect(await readdir(dir)).toHaveLength(2);
     expect(await readdir(dir)).toContain('kinoshelf-20200103-0000.sqlite');
+    // A copy of the database holds the Plex key: owner only, like the database itself.
+    expect((await stat(join(dir, task.backup?.file.name ?? ''))).mode & 0o777).toBe(0o600);
     const copy = new Database(join(dir, task.backup?.file.name ?? ''));
     expect(copy.prepare("SELECT id FROM jobs WHERE id = 'kept'").get()).toEqual({ id: 'kept' });
     copy.close();
@@ -410,11 +442,36 @@ describe('POST /api/maintenance/empty-replaced', () => {
     expect(await readdir(dir)).toEqual(['recent.jpg']);
   });
 
+  it('empties the replaced videos of the libraries, not their marker file', async () => {
+    const [config, library] = [await makeDir(), await makeDir()];
+    const kept = await put(join(library, 'video.mkv'), 'video');
+    const marker = await put(join(library, '.ignore'), '');
+    const database = migrated(new Database(':memory:'));
+    new SqliteJournal(database);
+    const files = new ReplacedFiles({
+      log: silent,
+      database,
+      dir: config,
+      libraryDirs: () => [library],
+      progress: new ProgressTracker(() => undefined),
+      busy: () => false,
+      days: () => 0,
+    });
+    expect((await files.figures()).files).toBe(1);
+    files.start({ all: true });
+    await vi.waitFor(() => {
+      expect(files.task()?.status).toBe('done');
+    });
+    expect(await readdir(library)).toEqual([marker.slice(library.length + 1)]);
+    expect(kept).toContain('video.mkv');
+  });
+
   it('refuses while a scan, a transfer or an undo runs', () => {
     const files = new ReplacedFiles({
       log: silent,
       database: new Database(':memory:'),
       dir: '/nowhere',
+      libraryDirs: () => [],
       progress: new ProgressTracker(() => undefined),
       busy: () => true,
       days: () => 30,
@@ -520,6 +577,91 @@ describe('POST /api/maintenance/tidy: subtitles', () => {
       files: false,
     });
     expect(response.statusCode).toBe(400);
+  });
+});
+
+describe('POST /api/maintenance/tidy: metadata', () => {
+  /** What Kinoshelf wrote in the library, as the journal knows it, and a file of another tool. */
+  async function withWritten(metadata: 'none' | 'nfo' = 'none') {
+    const source = await makeDir();
+    const folder = join(source, 'Dune (2021)');
+    await put(join(folder, 'Dune (2021).mkv'), 'video');
+    const h = await harness({
+      configDir: await makeDir(),
+      config: { libraries: [{ id: 'films', name: 'Films', source, type: 'movie', metadata }] },
+    });
+    const journal = new SqliteJournal(h.database);
+    for (const [name, kind] of [
+      ['movie.nfo', 'generated'],
+      ['poster.jpg', 'downloaded'],
+    ] as const) {
+      const path = join(folder, name);
+      await put(path, name);
+      const { size, mtimeMs } = await stat(path);
+      journal.record({
+        id: `${name}-entry`,
+        batchId: 'written',
+        kind,
+        source: kind === 'downloaded' ? 'https://image.example/p.jpg' : '',
+        destination: path,
+        createdDirectories: [],
+        at: new Date().toISOString(),
+        identity: { size, mtimeMs },
+      });
+    }
+    await put(join(folder, 'Dune (2021).nfo'), 'another tool');
+    return { h, folder };
+  }
+
+  const only = { library: 'films', folders: false, files: false, metadata: true };
+
+  it('reports what it would take aside and moves nothing in a dry run', async () => {
+    const { h, folder } = await withWritten();
+    const task = await tidy(h, { ...only, dryRun: true });
+    expect(task.status).toBe('done');
+    expect(task.metadata?.items).toMatchObject([
+      { path: join(folder, 'movie.nfo'), status: 'would-remove' },
+      { path: join(folder, 'poster.jpg'), status: 'would-remove' },
+    ]);
+    expect(task.metadata?.batch).toBeNull();
+    expect(await exists(join(folder, 'movie.nfo'))).toBe(true);
+  });
+
+  it('takes aside what Kinoshelf wrote, keeps the rest, and the batch can be undone', async () => {
+    const { h, folder } = await withWritten();
+    const task = await tidy(h, only);
+
+    expect(task.metadata?.items).toMatchObject([{ status: 'removed' }, { status: 'removed' }]);
+    expect(await exists(join(folder, 'movie.nfo'))).toBe(false);
+    expect(await exists(join(folder, 'Dune (2021).nfo'))).toBe(true);
+    const batch = task.metadata?.batch ?? '';
+    expect(batch).not.toBe('');
+
+    expect((await h.request('POST', `/api/batches/${batch}/undo`, {})).statusCode).toBe(202);
+    for (let i = 0; i < 200 && !(await exists(join(folder, 'movie.nfo'))); i++) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    expect(await readFile(join(folder, 'movie.nfo'), 'utf8')).toBe('movie.nfo');
+  });
+
+  it('keeps a file edited since', async () => {
+    const { h, folder } = await withWritten();
+    await writeFile(join(folder, 'movie.nfo'), 'edited by hand, and longer');
+    const task = await tidy(h, only);
+    expect(task.metadata?.items).toMatchObject([
+      { status: 'skipped', reason: 'changed' },
+      { status: 'removed' },
+    ]);
+    expect(await exists(join(folder, 'movie.nfo'))).toBe(true);
+  });
+
+  it('is refused for a library that still writes metadata', async () => {
+    const { h } = await withWritten('nfo');
+    const response = await h.request('POST', '/api/maintenance/tidy', only);
+    expect(response.statusCode).toBe(409);
+    expect(response.json<{ error: { code: string } }>().error.code).toBe(
+      'maintenance.metadata-still-written',
+    );
   });
 });
 

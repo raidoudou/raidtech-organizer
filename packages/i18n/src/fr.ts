@@ -46,7 +46,10 @@ export const fr: Record<keyof typeof en, string> = {
   'error.profile.yaml-syntax': 'Le profil n’est pas du YAML valide : {detail}',
   'error.provider.foreign-id':
     'Un identifiant du fournisseur « {received} » ne peut pas servir avec « {expected} ».',
+  'error.replace.changed':
+    'Le fichier à remplacer a changé depuis la comparaison, il a été laissé en place : {path}',
   'error.source.missing': 'Fichier source introuvable : {path}',
+  'error.source.symlink': 'La source est un lien symbolique, jamais suivi : {path}',
   'error.template.empty-segment':
     'Le template de nom a produit un nom de dossier ou de fichier vide : {template}',
   'error.template.invalid-escape':
@@ -81,6 +84,8 @@ export const fr: Record<keyof typeof en, string> = {
   'error.config.dir-not-writable':
     'Impossible d’écrire dans le dossier de configuration {path} (exécuté avec l’uid {uid}). Rendez-le accessible en écriture à cet utilisateur.',
   'error.config.invalid': 'Fichier de configuration invalide {path} : {detail}',
+  'error.undo.replaced-deleted':
+    'Cette vidéo remplacée a été supprimée, comme le demande sa bibliothèque : elle ne peut pas être récupérée ({path}).',
   'error.undo.backup-missing':
     'L’image qui était là avant n’est plus conservée ({path}) : elle ne peut pas être remise.',
   'error.undo.destination-changed':
@@ -124,6 +129,8 @@ export const fr: Record<keyof typeof en, string> = {
   'summary.line':
     'Bilan : {compliant} en place, {toRename} à ranger, {conflict} retenus, {ambiguous} ambigus, {unrecognized} non reconnus.',
   'notice.scan': 'Analyse en lecture seule. Utilisez « process --apply » pour ranger ces fichiers.',
+  'notice.read-only-config':
+    'Rien ne peut être écrit dans {path} : cette exécution garde ses réponses TMDB en mémoire et ne sait pas ce que les précédentes ont écrit.',
   'notice.dry-run': 'Simulation : rien n’a été écrit. Ajoutez --apply pour exécuter.',
 
   'apply.header': 'Exécution du lot {batch}',
@@ -315,6 +322,12 @@ export const fr: Record<keyof typeof en, string> = {
     'La première clé ne peut être créée que par une adresse locale (une adresse IP, localhost ou un nom comme nas.local). Pour utiliser {host}, ajoutez-le à KINOSHELF_ALLOWED_HOSTS.',
   'error.auth.unauthorized': 'Clé d’API incorrecte, ou session expirée.',
   'error.batch.already-undone': 'Ce lot a déjà été annulé.',
+  'error.batch.execution-running':
+    'Ce lot est encore en cours d’écriture : attendez la fin du transfert avant de l’annuler.',
+  'error.batch.maintenance-running':
+    'Des fichiers sont en cours de réécriture (un rangement ou un changement de NFO) : attendez la fin avant d’annuler un lot.',
+  'error.batch.another-undo-running':
+    'Un autre lot est en cours d’annulation : attendez la fin avant d’en annuler un second.',
   'error.batch.undo-in-progress': 'Ce lot est déjà en cours d’annulation.',
   'error.fs.not-a-directory': '{path} est un fichier, pas un dossier.',
   'error.fs.not-absolute': 'Un chemin doit être absolu (il commence par /).',
@@ -355,6 +368,11 @@ export const fr: Record<keyof typeof en, string> = {
   'error.library.invalid': 'Cette bibliothèque n’est pas valide : {detail}',
   'error.library.no-collections':
     'Cette bibliothèque n’écrit pas de NFO : elle n’a pas de collections, rien ne les dirait au lecteur.',
+  'error.library.no-nfo': 'Cette bibliothèque n’écrit pas de NFO : il n’y en a aucun à réécrire.',
+  'error.nfo.regenerate-in-progress':
+    'Les NFO de cette bibliothèque sont déjà en cours de réécriture.',
+  'error.nfo.regenerate-busy':
+    'Un scan, un transfert, un nettoyage, une annulation ou un autre changement de NFO est en cours : attendez qu’il se termine avant de réécrire les NFO.',
   'error.collection.name-required': 'Donnez un nom à la collection.',
   'error.collection.not-found': 'Cette collection n’est pas dans la bibliothèque.',
   'error.collection.not-custom': 'Seule une collection personnalisée peut être renommée.',
@@ -374,6 +392,8 @@ export const fr: Record<keyof typeof en, string> = {
     'Ce dossier n’est pas dans la bibliothèque (ou c’est la bibliothèque elle-même : analysez plutôt la bibliothèque).',
   'error.library.transfer-in-progress':
     'Un transfert contient déjà certains de ces éléments. Attendez qu’il se termine avant de les relancer.',
+  'error.library.plan-in-progress':
+    'Une préparation de cette bibliothèque est déjà en cours. Attendez qu’elle se termine.',
   'error.maintenance.replaced-busy':
     'Un scan, un transfert, un nettoyage, une annulation ou un autre vidage est en cours : attendez qu’il se termine pour vider les fichiers mis de côté.',
   'error.maintenance.imdb-busy':
@@ -386,6 +406,14 @@ export const fr: Record<keyof typeof en, string> = {
     'Les notes IMDb ne sont pas encore téléchargées : réessayez quand le téléchargement sera terminé.',
   'error.maintenance.busy':
     'Un scan ou un transfert est en cours : la base ne peut pas être compactée maintenant. Réessayez quand il sera terminé.',
+  'error.collection.write-in-progress':
+    'Les collections de cette bibliothèque sont déjà en cours de modification : attendez la fin.',
+  'error.collection.write-busy':
+    'Une annulation, un rangement ou un ajout de notes IMDb est en cours : il réécrirait les mêmes fichiers. Réessayez quand il sera terminé.',
+  'error.maintenance.tidy-busy':
+    'Un scan, un transfert, une annulation ou un ajout de notes IMDb est en cours : le rangement déplacerait des fichiers sous ses pieds. Réessayez quand il sera terminé.',
+  'error.maintenance.metadata-still-written':
+    'Cette bibliothèque écrit encore des métadonnées : réglez d’abord ses métadonnées sur « aucune », sinon les fichiers seraient réécrits.',
   'error.maintenance.database-task-running':
     'Une sauvegarde ou un compactage de la base est déjà en cours.',
   'error.maintenance.vacuum-failed':
@@ -397,6 +425,8 @@ export const fr: Record<keyof typeof en, string> = {
   'error.library.source-taken': 'La bibliothèque « {name} » lit déjà ce dossier.',
   'error.library.source-overlaps':
     'Ce dossier chevauche celui de « {name} » : l’un contient l’autre. Déclarez chaque dossier séparément, sans imbrication (par exemple /media/films comme bibliothèque, pas /media).',
+  'error.library.source-in-config':
+    'Ce dossier contient les données propres à Raidtech Organizer (la base, les sauvegardes, les fichiers mis de côté) ou se trouve dedans : choisissez un dossier de médias.',
   'error.library.wrong-type': 'La bibliothèque « {name} » ne contient pas ce type d’œuvre.',
   'error.queue.entry-not-found': 'Ce fichier n’est plus dans la file.',
   'error.queue.entry-held':
@@ -405,6 +435,8 @@ export const fr: Record<keyof typeof en, string> = {
   'error.queue.match-unknown': 'Aucune validation de ce fichier n’est connue.',
   'error.queue.not-duplicate':
     'La bibliothèque ne contient pas ce fichier : il n’y a rien à traiter malgré tout.',
+  'error.queue.no-unknown-episode':
+    'Aucun fichier de cette release n’a un épisode inconnu de TMDB : il n’y a rien à accepter.',
   'error.queue.entry-resolved': 'Ce fichier a déjà été traité ({resolution}).',
   'error.request.invalid': 'La requête a été refusée : {detail}',
   'error.request.not-found': 'Rien à cette adresse.',
@@ -413,6 +445,25 @@ export const fr: Record<keyof typeof en, string> = {
     'La clé d’API est définie par KINOSHELF_API_KEY, qui la remettrait au prochain démarrage. Modifiez plutôt la variable.',
   'error.settings.tmdb-key-from-env':
     'La clé TMDB est définie par TMDB_API_KEY, qui l’emporte sur config.yaml. Modifiez ou retirez plutôt la variable.',
+  'error.settings.oidc-from-env':
+    'La connexion unique est définie par les variables KINOSHELF_OIDC_*, qui l’emportent sur config.yaml. Modifiez ou retirez plutôt les variables.',
+  'error.auth.oidc-claim-missing':
+    'Le fournisseur n’a pas envoyé « {claim} », qui vous désigne ici. Vérifiez le claim choisi dans les réglages.',
+  'error.auth.oidc-expired':
+    'Cette connexion a pris trop de temps ou a déjà servi. Recommencez-la.',
+  'error.auth.oidc-failed':
+    'La connexion n’a pas pu aboutir. La raison est dans le journal (Système › Journaux) ; une heure décalée sur ce serveur en est une cause fréquente.',
+  'error.auth.oidc-host-not-allowed':
+    'Raidtech Organizer a été joint par une adresse à laquelle il ne peut pas confier le retour de la connexion. Définissez KINOSHELF_PUBLIC_URL avec l’adresse que vous utilisez (ou ouvrez-le par un nom local ou une adresse IP), puis réessayez.',
+  'error.auth.oidc-insecure-issuer':
+    'L’adresse du fournisseur ({host}) est en HTTP simple et n’est pas locale. Utilisez HTTPS.',
+  'error.auth.oidc-not-configured': 'La connexion unique n’est pas configurée.',
+  'error.auth.oidc-not-linked':
+    'Ce compte du fournisseur n’est pas lié à Raidtech Organizer. Connectez-vous avec la clé d’API, puis liez-le dans les réglages.',
+  'error.auth.oidc-subject-changed':
+    'Ce nom est lié à Raidtech Organizer, mais le fournisseur l’attribue maintenant à une autre identité. Connectez-vous avec la clé d’API, puis liez de nouveau votre compte dans les réglages.',
+  'error.auth.oidc-provider-error': 'Le fournisseur a refusé la connexion ({error}).',
+  'error.auth.oidc-unreachable': 'Le fournisseur est injoignable ({detail}).',
   'error.plex.not-signed-in': 'Plex n’accepte plus cette connexion. Reconnectez-vous.',
   'error.plex.pin-unknown': 'Cette connexion à Plex n’est plus valide. Recommencez-la.',
   'error.plex.unreachable': 'plex.tv est injoignable ({detail}). Réessayez dans un instant.',
@@ -494,6 +545,37 @@ export const fr: Record<keyof typeof en, string> = {
   'web.maintenance.imdb-nfo.state.ready': 'Le fichier de notes est prêt.',
   'web.maintenance.imdb-nfo.done':
     '{count, plural, =0 {Aucun NFO mis à jour} one {# NFO mis à jour} other {# NFO mis à jour}} · déjà présentes : {already} · sans note : {noRating} · laissés tels quels : {kept}',
+  'web.nfo-regenerate.title': 'Réécrire les NFO',
+  'web.nfo-regenerate.intro':
+    'Réécrit les NFO d’une bibliothèque à partir de ce que TMDB dit aujourd’hui, pour que ce qui a été ajouté depuis (une note, des mots-clés, la classification, un changement de langue) atteigne les fichiers déjà écrits. Un NFO modifié à la main ou par un lecteur est laissé tel quel.',
+  'web.nfo-regenerate.library.intro':
+    'L’historique annule une exécution : les anciens NFO sont conservés. Vérifiez d’abord ce qui changerait.',
+  'web.nfo-regenerate.check': 'Vérifier',
+  'web.nfo-regenerate.run': 'Réécrire…',
+  'web.nfo-regenerate.confirm': 'Réécrire les NFO',
+  'web.nfo-regenerate.does':
+    'Génère de nouveau les NFO de {name} à partir de TMDB : ceux des films, des séries et des épisodes.',
+  'web.nfo-regenerate.keeps':
+    'Un NFO qui n’a pas été écrit par Raidtech Organizer, ou que quelqu’un ou un lecteur (Jellyfin, Kodi) a modifié depuis, est laissé tel quel. Les anciens NFO sont conservés et l’historique annule l’exécution.',
+  'web.nfo-regenerate.running': '{done} œuvres sur {total}',
+  'web.nfo-regenerate.checked': 'Vérifié : {summary}',
+  'web.nfo-regenerate.history': 'Voir le lot',
+  'web.nfo-regenerate.rewritten.todo':
+    '{count, plural, one {# NFO serait réécrit} other {# NFO seraient réécrits}}',
+  'web.nfo-regenerate.rewritten.done':
+    '{count, plural, one {# NFO réécrit} other {# NFO réécrits}}',
+  'web.nfo-regenerate.unchanged': '{count, plural, one {# déjà à jour} other {# déjà à jour}}',
+  'web.nfo-regenerate.kept':
+    '{count, plural, one {# laissé tel quel} other {# laissés tels quels}}',
+  'web.nfo-regenerate.missing':
+    '{count, plural, one {# pas encore écrit} other {# pas encore écrits}}',
+  'web.nfo-regenerate.unknown':
+    '{count, plural, one {# œuvre inconnue de TMDB} other {# œuvres inconnues de TMDB}}',
+  'web.nfo-regenerate.nothing': 'Aucun NFO à réécrire.',
+  'web.nfo-regenerate.none': 'Aucune bibliothèque n’écrit de NFO.',
+  'web.nfo-regenerate.button': 'Réécrire le NFO',
+  'web.nfo-regenerate.hint':
+    'Génère de nouveau le NFO de cette œuvre à partir de ce que TMDB dit aujourd’hui. Un NFO modifié depuis est laissé tel quel ; l’historique l’annule.',
   'web.imdb-nfo.button': 'Ajouter la note IMDb au NFO',
   'web.imdb-nfo.hint':
     'Réécrit le NFO avec la note IMDb, si Raidtech Organizer l’a écrit et que personne ne l’a modifié depuis. L’ancien fichier est gardé et l’Historique peut annuler.',
@@ -550,7 +632,7 @@ export const fr: Record<keyof typeof en, string> = {
   'web.maintenance.replaced.button.all': 'Tout vider',
   'web.maintenance.replaced.confirm.title': 'Vider replaced/',
   'web.maintenance.replaced.does':
-    'Supprime définitivement {count, plural, one {# fichier} other {# fichiers}} ({size}) du dossier replaced/ de la configuration : ce que le nettoyage, les remplacements d’images et les collections y ont mis de côté. Les vidéos n’y sont jamais.',
+    'Supprime définitivement {count, plural, one {# fichier mis} other {# fichiers mis}} de côté ({size}) : ce que le nettoyage, les remplacements d’images et les collections ont placé dans le dossier replaced/ de la configuration, et les vidéos remplacées de vos bibliothèques (.kinoshelf-replaced).',
   'web.maintenance.replaced.batches':
     '{count, plural, =0 {Aucun lot de l’Historique n’en dépend.} one {Un lot de l’Historique ne pourra plus restaurer tous ses fichiers.} other {# lots de l’Historique ne pourront plus restaurer tous leurs fichiers.}}',
   'web.maintenance.replaced.undo':
@@ -599,6 +681,19 @@ export const fr: Record<keyof typeof en, string> = {
   'web.maintenance.progress.subtitles': 'Vidéos : {done} sur {total}',
   'web.maintenance.confirm.subtitles':
     '{count, plural, one {# sous-titre rangé à côté de sa vidéo} other {# sous-titres rangés à côté de leur vidéo}}',
+  'web.maintenance.metadata':
+    'Mettre aussi de côté les NFO et images écrits par Raidtech Organizer (cette bibliothèque n’en écrit plus)',
+  'web.maintenance.metadata.hint':
+    'Seulement les fichiers faits par Raidtech Organizer et que personne n’a modifiés depuis. Un fichier que vous avez changé, ou écrit par un autre outil, reste où il est.',
+  'web.maintenance.metadata.todo':
+    '{count, plural, one {# fichier de métadonnées à mettre de côté} other {# fichiers de métadonnées à mettre de côté}}',
+  'web.maintenance.metadata.done':
+    '{count, plural, one {# fichier de métadonnées mis de côté} other {# fichiers de métadonnées mis de côté}}',
+  'web.maintenance.metadata.kept':
+    '{count, plural, one {# fichier de métadonnées reste : il a été modifié depuis} other {# fichiers de métadonnées restent : ils ont été modifiés depuis}}',
+  'web.maintenance.progress.metadata': 'Fichiers de métadonnées : {done} sur {total}',
+  'web.maintenance.confirm.metadata':
+    '{count, plural, one {# fichier de métadonnées mis de côté} other {# fichiers de métadonnées mis de côté}}',
   'web.maintenance.report': 'Analyse',
   'web.maintenance.result': 'Terminé le {date}.',
   'web.maintenance.nothing': 'Rien à nettoyer.',
@@ -815,8 +910,13 @@ export const fr: Record<keyof typeof en, string> = {
   'web.logs.period.1h': 'Dernière heure',
   'web.logs.period.24h': '24 dernières heures',
   'web.logs.period.all': 'Tout ce qui est gardé',
+  'web.logs.size': 'Lignes par page',
   'web.logs.follow': 'Suivre en direct',
   'web.logs.shown': '{count, plural, one {# ligne affichée} other {# lignes affichées}}',
+  'web.logs.shown-of':
+    '{count} sur {total, plural, one {# ligne correspondante} other {# lignes correspondantes}}',
+  'web.logs.older':
+    'Afficher {count, plural, one {# ligne plus ancienne} other {# lignes plus anciennes}}',
   'web.logs.download': 'Télécharger',
   'web.logs.new':
     '{count, plural, one {# nouvelle ligne} other {# nouvelles lignes}} · reprendre le suivi',
@@ -865,6 +965,9 @@ export const fr: Record<keyof typeof en, string> = {
   'web.library.never.body': 'Mettez à jour depuis la source pour lister ce qu’elle contient.',
   'web.library.failed': 'Le dernier scan de {name} a échoué.',
   'web.library.failed.link': 'Voir l’historique',
+  'web.library.left-out':
+    'Le dernier scan de {name} a laissé de côté {count} vidéo(s) bien plus petites que les autres de leur dossier (des samples ?).',
+  'web.library.left-out.link': 'Voir lesquelles',
   'web.library.filter.all': 'Tout',
   'web.library.todo.label': 'À traiter',
   'web.library.nothing': 'Rien à traiter',
@@ -945,6 +1048,7 @@ export const fr: Record<keyof typeof en, string> = {
     'Seul le NFO est réécrit, aucun fichier n’est déplacé. Plex et Jellyfin créent la collection à partir de la balise <set>.',
   'web.collection.done':
     'Collection modifiée · {rewritten, plural, one {# NFO réécrit} other {# NFO réécrits}}',
+  'web.collection.unchanged': 'Rien à modifier : les NFO disent déjà cela',
   'web.collection.kept': 'laissés tels quels, modifiés depuis : {kept}',
   'web.collection.missing': 'pas encore écrits, utilisez « Actualiser » : {missing}',
   'web.collections.view.label': 'Affichage',
@@ -969,6 +1073,8 @@ export const fr: Record<keyof typeof en, string> = {
   'web.collections.send.nothing': 'Rien à envoyer.',
   'web.collections.send.one': 'Envoyer à {servers}',
   'web.collections.send.none': 'Rien à envoyer',
+  'web.collections.lone':
+    'Plex et Jellyfin ne créent une collection que lorsque la bibliothèque contient deux de ses films : rien n’est envoyé d’ici là.',
   'web.collections.empty':
     'Aucune collection dans cette bibliothèque. Un film en fait partie dès que TMDB le range dans une saga, ou que vous le rangez dans une collection personnalisée.',
   'web.collections.empty.filtered': 'Aucune collection ne correspond à ce filtre.',
@@ -1057,6 +1163,7 @@ export const fr: Record<keyof typeof en, string> = {
   'web.library.shows.missing': 'Manquants : {count}',
   'web.library.shows.open': 'Afficher les saisons de {title}',
   'web.library.shows.close': 'Masquer les saisons de {title}',
+  'web.library.shows.collapseAll': 'Tout replier',
   'web.library.shows.page': 'Ouvrir la fiche de {title}',
   'web.library.shows.undetermined':
     'TMDB n’a pas répondu : impossible de dire quels épisodes manquent.',
@@ -1098,6 +1205,7 @@ export const fr: Record<keyof typeof en, string> = {
   'web.tip.transfer': 'Déplace ou copie ce fichier comme prévu, vers sa bibliothèque.',
   'web.tip.ignore':
     'Retire ce fichier de la liste et des prochains scans (Réglages › Fichiers ignorés le fait réapparaître). Rien n’est déplacé ni supprimé.',
+  'web.tip.help': 'Afficher l’aide de ce bouton',
   'web.library.run.size': 'Taille d’image',
   'web.library.run.size.auto': 'Automatique (nom du fichier, puis le fichier lui-même)',
   'web.library.run.title.refresh': 'Aperçu des fichiers manquants',
@@ -1106,6 +1214,7 @@ export const fr: Record<keyof typeof en, string> = {
   'web.library.run.skipped':
     '{count, plural, one {# élément n’a} other {# éléments n’ont}} rien à faire et {count, plural, one {est écarté} other {sont écartés}}.',
   'web.library.run.confirm': 'Lancer',
+  'web.library.run.planning': 'Lecture des fichiers… {done} sur {total}',
   'web.library.run.running': 'Lancement…',
   'web.library.run.cancel': 'Annuler',
   'web.library.run.started': 'Lancé : le lot est dans l’historique.',
@@ -1195,6 +1304,11 @@ export const fr: Record<keyof typeof en, string> = {
   'web.activity.task.empty-replaced': 'Vidage de replaced/',
   'web.activity.task.adopt-collections': 'Choix des images TMDB des collections de {name}',
   'web.activity.task.send-collections': 'Envoi des images de collections de {name}',
+  'web.activity.task.regenerate-nfo': 'Réécriture des NFO de {name}',
+  'web.activity.task.regenerate-nfo-check': 'Vérification des NFO de {name}',
+  'web.activity.task.write-collections': 'Modification des collections de {name}',
+  'web.activity.task.plan-library': 'Préparation des fichiers de {name}',
+  'web.activity.task.plan-library-check': 'Vérification des fichiers de {name}',
   'web.activity.task.scan': 'Analyse de {name}',
   'web.activity.task.reevaluate': 'Comparaison des arrivées avec {name}',
   'web.activity.task.reevaluated':
@@ -1216,6 +1330,8 @@ export const fr: Record<keyof typeof en, string> = {
   'web.library.progress.found':
     '{count, plural, one {# vidéo trouvée} other {# vidéos trouvées}} pour l’instant',
   'web.library.progress.done': '{done} sur {total} identifiés',
+  'web.library.progress.library': 'Mise à jour de la bibliothèque…',
+  'web.library.progress.library.count': '{done} fichiers sur {total} enregistrés',
   'web.library.progress.stalled': 'Toujours en cours : TMDB répond peut-être lentement.',
   'web.library.present': 'présent',
   'web.library.missing': 'manquant',
@@ -1231,6 +1347,8 @@ export const fr: Record<keyof typeof en, string> = {
   'web.arrivals.title': 'Arrivées',
   'web.arrivals.intro':
     'Les téléchargements qui vous attendent : lancez le transfert de ceux que Raidtech Organizer a identifiés, ou choisissez l’œuvre et la bibliothèque des autres.',
+  'web.arrivals.source.label': 'Dossier d’arrivée',
+  'web.arrivals.source.all': 'Tous les dossiers',
   'web.arrivals.filter.label': 'Filtrer par état',
   'web.arrivals.filter.all': 'Tout',
   'web.arrivals.filter.ready': 'Prêts à transférer',
@@ -1273,10 +1391,10 @@ export const fr: Record<keyof typeof en, string> = {
     'Dossiers trouvés : {submitted} envoyé(s), {pending} en cours de stabilisation.',
   'web.arrivals.recheck': 'Tout réanalyser',
   'web.arrivals.recheck.hint':
-    'Repart de zéro : chaque fichier des dossiers d’arrivée est réanalysé, sauf ceux qui attendent déjà ici. Utile après avoir vidé une bibliothèque.',
+    'Repart de zéro : chaque fichier des dossiers d’arrivée est réanalysé, sauf ceux qui attendent déjà ici, et met de côté les fichiers en attente qui ne sont plus sur le disque. Utile après avoir vidé une bibliothèque.',
   'web.arrivals.detect': 'Détecter les fichiers déjà présents dans les bibliothèques',
   'web.arrivals.detect.hint':
-    'Relit chaque bibliothèque, puis écarte les fichiers en attente qu’elle contient déjà. Utile après avoir ajouté des fichiers à une bibliothèque à la main.',
+    'Relit chaque bibliothèque (si un dossier d’arrivée est choisi, seulement celles où il envoie), puis écarte les fichiers en attente qu’elle contient déjà. Utile après avoir ajouté des fichiers à une bibliothèque à la main.',
   'web.arrivals.detect.done':
     '{count, plural, one {Lecture de # bibliothèque} other {Lecture de # bibliothèques}} : les fichiers déjà présents sont écartés à la fin. Le panneau d’activité la suit.',
   'web.arrivals.detect.none': 'Aucune bibliothèque à lire. Ajoutez-en une dans les réglages.',
@@ -1338,6 +1456,38 @@ export const fr: Record<keyof typeof en, string> = {
   'web.libraries.mode': 'Mode fichier',
   'web.libraries.mode.hardlink.warning':
     'Source et destination doivent être sur le même système de fichiers. Sinon, l’opération échoue avec une erreur explicite : aucun repli automatique vers la copie.',
+  'web.libraries.invalid.replace': 'Ajoutez au moins un critère, ou désactivez le remplacement.',
+  'web.libraries.replace': 'Remplacement des fichiers',
+  'web.libraries.replace.enable': 'Remplacer un fichier quand un meilleur arrive',
+  'web.libraries.replace.hint':
+    'Le premier critère qui départage les deux fichiers décide ; un fichier moins bon ou une égalité vous sont laissés à vérifier. Quand la bibliothèque contient déjà plusieurs versions d’un film ou d’un épisode, rien n’est remplacé, quels que soient les critères.',
+  'web.libraries.replace.by.resolution': 'Meilleure définition',
+  'web.libraries.replace.by.hdr': 'Meilleur HDR',
+  'web.libraries.replace.by.codec': 'Codec vidéo',
+  'web.libraries.replace.by.size': 'Taille du fichier',
+  'web.libraries.replace.prefer.av1': 'AV1',
+  'web.libraries.replace.prefer.hevc': 'HEVC (H.265)',
+  'web.libraries.replace.prefer.h264': 'H.264',
+  'web.libraries.replace.prefer.larger': 'Le plus gros',
+  'web.libraries.replace.prefer.smaller': 'Le plus petit',
+  'web.libraries.replace.help.hdr':
+    'Le HDR affiche une plus grande étendue de lumière et de couleurs, sur un écran compatible. Du meilleur au moins bon : Dolby Vision, HDR10+, HDR10, HLG, puis sans HDR (SDR).',
+  'web.libraries.replace.help.codec':
+    'La manière dont la vidéo est compressée. HEVC et AV1 prennent moins de place que H.264 à image égale, mais tous les appareils ne lisent pas AV1. Le codec choisi ici l’emporte sur tous les autres ; entre deux autres, le critère suivant décide.',
+  'web.libraries.replace.resolution.warning':
+    'Attention : si « Meilleure définition » n’est pas en premier, un fichier de définition inférieure peut en remplacer un meilleur, un 1080p à la place d’une 4K par exemple.',
+  'web.libraries.replace.up': 'Monter « {name} »',
+  'web.libraries.replace.down': 'Descendre « {name} »',
+  'web.libraries.replace.remove': 'Retirer « {name} »',
+  'web.libraries.replace.keep': 'Conserver la vidéo remplacée',
+  'web.libraries.replace.keep.hint':
+    'Elle est déplacée dans un dossier caché de cette bibliothèque (.kinoshelf-replaced), sans être copiée. L’annulation la ramène, tant que l’onglet Maintenance n’a pas vidé le dossier.',
+  'web.libraries.replace.delete.warning':
+    'Attention : la vidéo remplacée est supprimée définitivement. Contrairement à tout le reste de ce que fait Raidtech Organizer, elle est irrécupérable : ni par une annulation, ni depuis l’historique. Ses sous-titres et son NFO restent conservés.',
+  'web.queue.duplicate.replaces':
+    'Le transfert de ce fichier remplace celui ci-dessus, selon les critères de la bibliothèque.',
+  'web.queue.duplicate.replaces-deletes':
+    'La vidéo remplacée sera supprimée définitivement : elle est irrécupérable.',
   'web.libraries.threshold': 'Seuil de traitement automatique',
   'web.libraries.threshold.default': 'Utiliser le seuil par défaut',
   'web.libraries.threshold.hint':
@@ -1517,6 +1667,9 @@ export const fr: Record<keyof typeof en, string> = {
     'Le numéro de partie et l’année désignent des films différents.',
   'web.queue.episode-unknown':
     'TMDB ne connaît pas la saison et l’épisode de {count, plural, one {# fichier} other {# fichiers}} de cette série : la numérotation peut différer, ou {count, plural, one {il n’en fait} other {ils n’en font}} pas partie. À vérifier avant de valider.',
+  'web.queue.episode-accept': 'Accepter tels quels',
+  'web.queue.episode-accept-hint':
+    'Retenu pour cette série : les prochains scans reconnaissent ces épisodes au lieu de les retenir.',
   'web.queue.no-candidates': 'Aucun candidat. Cherchez à la main ci-dessous.',
   'web.queue.score': '{score} % de correspondance',
   'web.queue.tmdb-link': 'Ouvrir la fiche TMDB (nouvel onglet)',
@@ -1547,6 +1700,10 @@ export const fr: Record<keyof typeof en, string> = {
   'web.queue.validate': 'Valider',
   'web.queue.validating': 'Validation…',
   'web.queue.validating.progress': 'Validation… {done}/{total}',
+  'web.queue.validating.files': 'Lecture des fichiers… {done}/{total}',
+  'web.queue.validating.saving': 'Enregistrement…',
+  'web.queue.validating.metadata': 'Lecture des métadonnées',
+  'web.queue.validating.reading': 'Lecture des fichiers',
   'web.queue.ignore': 'Ignorer',
   'web.queue.library': 'Bibliothèque de destination',
   'web.queue.library.none.movie':
@@ -1652,7 +1809,7 @@ export const fr: Record<keyof typeof en, string> = {
     '{count, plural, one {# fichier mis de côté} other {# fichiers mis de côté}}',
   'web.history.extra.removed': 'Mis de côté',
   'web.history.extras.hint.removed':
-    'Fichiers mis de côté par un nettoyage : ils sont conservés dans le dossier de configuration de Raidtech Organizer, et annuler le lot les remet en place.',
+    'Fichiers mis de côté par un nettoyage ou un remplacement : ils sont conservés, et annuler le lot les remet en place. Une vidéo remplacée que sa bibliothèque ne conserve pas ne peut pas revenir.',
   'web.history.items': 'Fichiers',
   'web.history.extras': 'Métadonnées écrites',
   'web.history.extras.hint':
@@ -1689,11 +1846,33 @@ export const fr: Record<keyof typeof en, string> = {
   'web.history.undo.progress.label': 'Avancement de l’annulation',
   'web.history.undo.result':
     'Lot annulé : {undone, plural, one {# restauré} other {# restaurés}}, {skipped, plural, one {# laissé} other {# laissés}} en place, {failed} en échec.',
-  'web.history.show-all': 'Afficher toutes les analyses',
-  'web.history.show-all.hint':
-    'Les analyses terminées qui n’ont rien déplacé sont conservées, seulement masquées par défaut.',
+  'web.history.analysis.hint':
+    'Comprend les analyses terminées qui n’ont rien déplacé, que la liste par défaut masque.',
+  'web.history.type.analysis': 'Analyse',
   'web.history.kind.job': 'Analyse',
   'web.history.routine': 'rien de déplacé',
+  'web.history.filters.label': 'Filtrer l’historique',
+  'web.history.filter.type': 'Type',
+  'web.history.filter.type.all': 'Tous les types',
+  'web.history.filter.status': 'Statut',
+  'web.history.filter.status.all': 'Tous les statuts',
+  'web.history.filter.from': 'Du',
+  'web.history.filter.to': 'Au',
+  'web.history.filter.reset': 'Effacer les filtres',
+  'web.history.filtered-empty': 'Aucune ligne ne correspond à ces filtres.',
+  'web.history.type.transfer': 'Transfert',
+  'web.history.type.metadata': 'Métadonnées écrites',
+  'web.history.type.nfo': 'NFO réécrits',
+  'web.history.type.images': 'Images remplacées',
+  'web.history.type.tidy': 'Nettoyage',
+  'web.history.content.transfers':
+    '{count, plural, one {# fichier transféré} other {# fichiers transférés}}',
+  'web.history.content.nfo': '{count, plural, one {# NFO} other {# NFO}}',
+  'web.history.content.images': '{count, plural, one {# image} other {# images}}',
+  'web.history.content.removed':
+    '{count, plural, one {# fichier mis de côté} other {# fichiers mis de côté}}',
+  'web.history.day.toggle': 'Afficher ou masquer le {day}',
+  'web.history.day.count': '{count, plural, one {# ligne} other {# lignes}}',
   'web.history.job.title': 'Job {id}',
   'web.history.job.apply': 'Analyse et transfert',
   'web.history.job.analyse': 'Analyse seule',
@@ -1708,6 +1887,10 @@ export const fr: Record<keyof typeof en, string> = {
   'web.history.job.settings': 'Ouvrir les réglages',
   'web.history.job.tech.show': 'Afficher le détail technique',
   'web.history.job.tech.hide': 'Masquer le détail technique',
+  'web.history.job.left-out': 'Laissées de côté pour leur taille',
+  'web.history.job.left-out.hint':
+    'Ces vidéos sont bien plus petites que les autres de leur dossier (moins de 5 % de la plus grosse et moins de 256 Mio) : elles ont été prises pour des samples ou des bandes-annonces et n’ont pas été lues. Rien n’a été déplacé ni supprimé.',
+  'web.history.job.left-out.size': '{size} contre {largest}',
   'web.history.job.used': 'Réglages utilisés',
   'web.history.job.used.mode': 'Mode',
   'web.history.job.used.destination': 'Destination',
@@ -1930,6 +2113,49 @@ export const fr: Record<keyof typeof en, string> = {
   'web.path.empty.file': 'Aucun dossier ni fichier YAML ici.',
   'web.path.truncated':
     'Seules les premières entrées sont affichées : saisissez le chemin pour le reste.',
+  'web.login.sso': 'Se connecter avec {label}',
+  'web.login.or': 'ou avec la clé d’API',
+  'web.settings.sso.title': 'Connexion unique (OIDC)',
+  'web.settings.sso.hint':
+    'Connectez-vous avec votre fournisseur d’identité (Pocket ID, Authelia, Authentik, Tinyauth…) sans saisir la clé d’API. La clé reste valable partout, et seule l’identité que vous liez ici peut ouvrir une session.',
+  'web.settings.sso.env':
+    'Ces réglages viennent des variables KINOSHELF_OIDC_* : modifiez les variables pour les changer.',
+  'web.settings.sso.enabled': 'Activer la connexion unique',
+  'web.settings.sso.provider': 'votre fournisseur',
+  'web.settings.sso.issuer': 'URL de l’émetteur',
+  'web.settings.sso.issuer.hint':
+    'L’adresse du fournisseur, telle que dans son document de découverte. La changer délie votre compte.',
+  'web.settings.sso.client': 'Identifiant du client',
+  'web.settings.sso.secret': 'Secret du client',
+  'web.settings.sso.secret.set': 'Un secret est enregistré. Laissez vide pour le conserver.',
+  'web.settings.sso.secret.required': 'Un nouveau fournisseur a besoin de son secret client.',
+  'web.settings.sso.scopes': 'Scopes',
+  'web.settings.sso.scopes.hint':
+    'Séparés par des espaces. Vide : openid profile email. « openid » est toujours ajouté.',
+  'web.settings.sso.claim': 'Claim qui vous désigne',
+  'web.settings.sso.claim.hint':
+    'Ce qui vous identifie chez le fournisseur, et ce dont le lien ci-dessous est fait. Vide : preferred_username. Le changer délie votre compte.',
+  'web.settings.sso.label': 'Libellé du bouton',
+  'web.settings.sso.label.hint':
+    'Le bouton affichera « Se connecter avec … » suivi de ce texte. Vide : le nom d’hôte du fournisseur.',
+  'web.settings.sso.redirect': 'URI de redirection',
+  'web.settings.sso.redirect.hint':
+    'Déclarez exactement cette adresse chez le fournisseur. Derrière un proxy, définissez KINOSHELF_PUBLIC_URL si ce n’est pas celle que vous utilisez.',
+  'web.settings.sso.test': 'Tester la configuration',
+  'web.settings.sso.testing': 'Test en cours…',
+  'web.settings.sso.test.ok': 'Le fournisseur répond ({issuer}).',
+  'web.settings.sso.unsaved':
+    'Enregistrez d’abord les modifications : le test et la liaison utilisent ce qui est enregistré.',
+  'web.settings.sso.link.title': 'Votre compte',
+  'web.settings.sso.link.none': 'Pas encore lié. Liez-le pour vous connecter avec {label}.',
+  'web.settings.sso.link': 'Lier mon compte {label}',
+  'web.settings.sso.link.done': 'Lié à {value} depuis le {date}.',
+  'web.settings.sso.linked': 'Votre compte est lié.',
+  'web.settings.sso.unlink': 'Délier',
+  'web.settings.sso.unlink.warning':
+    'Délier {value} ? Vous vous connecterez avec la clé d’API jusqu’à ce que vous liiez à nouveau un compte.',
+  'web.settings.sso.unlink.confirm': 'Oui, délier',
+  'web.settings.sso.unlink.cancel': 'Annuler',
   'web.settings.access.title': 'Clé d’API',
   'web.settings.access.env':
     'La clé vient de KINOSHELF_API_KEY : changez la variable pour la remplacer.',

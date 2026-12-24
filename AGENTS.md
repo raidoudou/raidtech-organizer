@@ -21,7 +21,9 @@ below), metadata included for a library that is already organized. Releases: see
 
 Samples are skipped by name (`sample.*`, a `Sample` folder) and by size (`tooSmall`, `discover.ts`: under 5 % of
 the largest video of their folder and under 256 MiB, two videos at least, never the loose files of a root that holds
-releases); each size skip goes to `DiscoverOptions.onSkipped`: the `scan` log and a CLI notice, not yet the web.
+releases); each size skip goes to `DiscoverOptions.onSkipped`: the `scan` log, a CLI notice, and the job (`jobs.skipped`, migration
+`server:005`, at most 500 kept; `leftOut` of `GET /api/jobs/{id}`, listed by `JobDetail`; `lastScan.leftOut` of a library, a note
+in `LibraryView` linking to the job).
 
 Backlog, not built: reading completion from a download client's own API (see "Getting downloads in").
 
@@ -29,6 +31,8 @@ Backlog, not built: reading completion from a download client's own API (see "Ge
 
 - **Everything is in English**: code, comments, identifiers, commit messages, PR titles, docs,
   README.
+  The one exception is `docs/fr/`, the French edition of `docs/`: a translation, English staying the source
+  (`scripts/docs-i18n.mjs` tells which pages are to translate again; see "Translations" in `docs/9-development.md`).
 - **Conventional Commits** for every commit (`feat(core): …`, `fix(cli): …`, `chore: …`,
   `test(core): …`, `docs: …`). Scope = package name without the `@kinoshelf/` prefix. Imperative
   mood, subject under 72 characters. Never commit unless asked.
@@ -39,6 +43,8 @@ Backlog, not built: reading completion from a download client's own API (see "Ge
 - **The REST API serves its clients, nothing more**: the web, the CLI (`kinoshelf submit`) and the
   e2e. A route, a parameter or a response field none of them reads is removed, not kept "for the
   API"; tests read the stores (`jobEntries`, `executionOf` in the server's test harness) instead.
+  The one way a video gives up its name is a library's `replace` rules (see "Replacing a file"): it is moved away
+  first, never written over.
 - No automatic fallback when a hardlink is impossible: fail with an explicit error.
 - **A file a library already holds is renamed, never copied** (`MoveOptions.sameDevice`, set by the
   executor for a `move` whose source is under the plan's root): across file systems it fails with
@@ -176,7 +182,7 @@ nowhere: a custom profile file is to be discussed again.
   moved (the planner returns `in-place` first). `pruneVacated` removes sub-folders holding only our files or nothing.
   What stays behind is told: `PlanItem.leftBehind` (`language-unknown`, `language-taken`) goes to `ItemResult`, the
   dry-run report (`items[].leftBehind`), the preview of a rename and the CLI (`scan`, `process`; `leftBehind` in `--json`). **The subtitle files beside a version** are
-  read from the disk by the page of one item only (`GET .../items/{itemId}`: `versions[].subtitles`, `findSubtitles`, the
+  read from the disk by the page of one item only (`GET .../items/{itemId}/files`: `versions[].subtitles`, `findSubtitles`, the
   names beside the video, a `Subs` folder not counted, none for a list, which never reads the disk), shown by `VersionsTable`
   under the tracks of ffprobe. They are not stored: Bazarr and the like add them at any time.
   **A video already in place** never goes through the planner, so its `Subs` folder is brought beside it by the
@@ -228,12 +234,21 @@ nowhere: a custom profile file is to be discussed again.
   (`POST /api/entries/:id/match`) an episode applies the choice to the other pending episodes of its
   cluster (`followers` in the answer); `ignore` does the same. There are
   no aliases and no "remember this title": correct the release once.
+- **Episodes TMDB does not list** (`score.ts` `episodeCloseness`, `EpisodeAcks`, `episode_acks`, migration `server:007`): an
+  episode absent from TMDB's season caps the score under the threshold (numbering that differs, or another series), so it goes
+  to review, and the panel says so (`episodeUnknown`, `seasonUnknown` of the stored candidate). A scan replaces the rows and
+  forgets what was decided, so the owner's **Accept as is** (`POST /api/entries/{id}/accept-episodes`, the alert of
+  `ArrivalDetail`, nowhere else) is kept **per series**, not per library or folder: the episodes of the files listed, or the whole
+  season (`episode` -1) when TMDB lacks it entirely, so one arriving later is covered. `analyze` takes it as
+  `acceptedEpisodes` (the matcher counts an accepted episode as existing, the series being chosen on the rest as usual), read once
+  per analysis (`acceptance()`). Accepting only clears the warning on the stored entries (their score is the analysis's: the file
+  is still validated, or matched at the next scan). There is no way to lift an acceptance yet: not built until asked.
 - **Path picker** (`GET /api/fs?path=…[&files=yaml]`): the settings browse the server's disk for the
   destination folders and a custom profile, since a browser cannot see it (and in Docker only
   mounted folders exist). It lists sub-folders (and YAML files when asked), names only, hidden
   entries left out, symlinks shown as their target, at most 2000 entries. It is not restricted to
   configured roots, which is what is being chosen: the API key already lets its holder submit any
-  path to `POST /api/jobs`. Keep it to names; never return file contents. The Plex/Jellyfin path
+  path to `POST /api/jobs`. Keep it to names; never return file contents. Any path a client sends is a `pathString` (no NUL, 4096 at most): a NUL made `stat` throw a bare 500. The Plex/Jellyfin path
   mappings only "Path in Kinoshelf" uses it; the other side is a path on _their_ machine, typed.
 - `ParsedMedia.volume` (`Kill.Bill.Vol.2`, `Deathly.Hallows.Part.2`, movies only: guessit's `volume`
   or `part`) is compared with the installment number in a candidate's title (`Volume 2`, `Part II`,
@@ -251,6 +266,9 @@ nowhere: a custom profile file is to be discussed again.
 - Each user provides their own TMDB key; none is ever embedded. Put it in `.env` (git-ignored) as
   `TMDB_API_KEY`; never read or print it. `pnpm test:live` runs the contract tests against the
   real API.
+  **What TMDB sends is bounded** (`readBounded`, `core/src/bounded-body.ts`): an answer is read as a stream and cut at 5 MB
+  (`MAX_BODY_BYTES`, not retried), a poster at 2 MB, and both ask `redirect: 'error'` (the v3 key is in the address, which a
+  redirection would carry along). Read any new foreign body this way: `text()` and `arrayBuffer()` hold it whole first.
 - **A variable that overrides a setting is said so in the settings.** `TMDB_API_KEY` and
   `KINOSHELF_API_KEY` win over what the settings could save, so `GET /api/settings` reports their
   `source`, the field is disabled with an explanation, and the API refuses the change with a 409
@@ -284,6 +302,10 @@ nowhere: a custom profile file is to be discussed again.
   device). A token typed in `apiKey.plex` wins in `Notifier.configure`; signing in removes it.
   `KINOSHELF_PLEX_TV_URL` points at a fake plex.tv (the e2e stack, and `test/fake-plex-tv.ts` which
   checks the signatures against the registered key).
+- **Webhooks are free to point anywhere, local network included** (decided, `docs/6-configuration.md`): unlike a custom image
+  address (`allowLocalImageUrls`), no SSRF filter, because ntfy, Gotify and Home Assistant are on the owner's network. What
+  stays: `redirect: 'manual'` (a redirection would carry the headers elsewhere), a body fixed by the format, and the owner's
+  key (or session) to set one. Do not add a filter "for safety" without reopening that decision.
 - **Exposed server** (`app.ts`, `attempts.ts`, `web.ts`): everything under `/api` needs the key, the
   OpenAPI document included (only `/health` and the sign-in/setup routes are public). An address with
   ten wrong keys in ten minutes gets a 429 (`auth.too-many-attempts`), a right key included: that is
@@ -312,9 +334,11 @@ badge before it is built.
   keeps the last 5000 lines in memory (what the page lists) and writes `<config>/logs/kinoshelf.log`, rotated at
   10 MB with 3 files kept, read back at start so a restart does not empty the page; `main.ts` also echoes each
   line to stdout (`docker logs`). A line carries a `component` (`server` by default, else named by the code that
-  logs it: `http`, `scan`, `transfer`, `watcher`, `tmdb`, `notify`, `collections`, `maintenance`; `app.log.child({ component })`) and optionally a
+  logs it: `http`, `scan`, `transfer`, `watcher`, `tmdb`, `notify`, `collections`, `maintenance`, `auth`; `app.log.child({ component })`) and optionally a
   `job`. A request is one `http` line at `debug` (never the reads of `/api/logs` or `/api/events`).
-- **Secrets are wiped when a line is written** (`scrub`): the values the settings and the environment hold (TMDB,
+- **A line is bounded** (`clampLine`, 8 KB: long fields cut at 2000 characters, still a JSON line), and the refused-key lines are
+  limited to 20 a minute (`AttemptLimiter.refusalNotice`, the next one counts what was left out).
+- **Secrets are wiped when a line is written** (`scrub`, the values listed by `secretsOf`, `secrets.ts`, which `kinoshelf-server notify` applies to what it prints too): the values the settings and the environment hold (TMDB,
   API, Plex and Jellyfin keys, webhook addresses and headers, read at each line since the settings change) and the
   shapes that carry one anyway (`api_key=`, `token=`, `X-Plex-Token=`, `Bearer …`). The list, the file and the
   download are all wiped: never log a secret and count on the display to hide it.
@@ -371,6 +395,28 @@ severity }`, `area` being its card and `code` translated by the web (`web.health
   one runs (or was just started). The checkbox "also handle `<film>.nfo`" reads the report again with `nfo: true`. **Decided not to build**: a
   warning in the rename preview that a `<film>.nfo` stays where it is (it would touch the core, the server, the contract, the
   preview and the CLI for one piece of information; the Maintenance tab counts those files).
+- **Metadata set aside** (`maintenance/tidy-metadata.ts`, `metadata: true` of `POST /api/maintenance/tidy`, a part `metadata` of the
+  task; the checkbox of `MaintenanceLibrary.svelte`): after a library goes from `nfo` to `none`, what Kinoshelf wrote stays. The
+  journal says what it made (`Journal.madeFilesUnder(root)`: the latest `generated`/`downloaded`/`replaced` entry per destination,
+  undone ones left out, one with no identity not listed), and only a file whose size and date are still the ones journaled goes to
+  `<config>/replaced/` (`takeOut`, `removed` entries, **one batch**, undone from the History). One edited since stays and is
+  reported (`changed`), one already gone is `gone`, a file the journal does not know is never looked at. The identity is checked
+  again right before each move. The core does not read the profile: the route refuses a library that still writes metadata (409
+  `maintenance.metadata-still-written`, judged with `libraryProfile`, even for a report), and the web offers the box only for one
+  that does not. Off by default, never part of `kinoshelf tidy` (web and API only). The list's NFO and image flags stay as they were
+  until the next scan, as after an undo.
+- **Regenerating the NFO** (`nfo-regenerate.ts`, `NfoRegenerator`, `NfoTasks`; `POST`/`GET /api/libraries/{id}/nfo-regenerate`,
+  `{ dryRun?, tmdbIds? }`; `MaintenanceNfo.svelte` per library, `RegenerateNfoButton.svelte` on a work's page): what is added to
+  an NFO's content (a rating, tags, `<mpaa>`, a language) only reaches the files written afterwards, so the owner asks for the
+  rest. **A third place an NFO is rewritten, on the same terms as a collection change** (`rewriteNfo`: generated whole, only if
+  Kinoshelf wrote it and nobody touched it since, the old one in `<config>/replaced/`, one batch the History undoes). Every NFO
+  of a work is handled together: a movie's in each folder it sits in (with the owner's collection choice), a show's
+  `tvshow.nfo` and the NFO of each video (a file holding several episodes gets one `<episodedetails>` each). Never inside a
+  request: a task per library in memory (`progress` event, activity codes `regenerate-nfo` / `regenerate-nfo-check`), the
+  dry run included (`rewriteNfo`'s `dryRun` classifies without writing, so the report counts `rewritten`, `unchanged`, `kept`,
+  `missing`, and `unknown` for works TMDB no longer knows, which never stop the others). It excludes, and is excluded by, a
+  scan, a transfer, an undo, a tidy-up, the IMDb ratings run and a change of collection (409 `nfo.regenerate-busy`). **Not
+  built**: a run over every library at once, a way to choose which fields to refresh (the NFO is whole or untouched).
 - **Maintenance actions** (`MaintenanceActions.svelte`, `ActionCard`, `ActionDialog`, `database-tasks.ts`; `GET /api/maintenance`
   gives the figures the cards show): a grid of cards above the tidy-up, each saying what it does and what it leaves alone, and asking
   before it starts. "Purge hidden analyses" (`POST /api/maintenance/purge-hidden`, `forgetRoutineJobs`) forgets at once the
@@ -394,6 +440,59 @@ severity }`, `area` being its card and `code` translated by the web (`web.health
 - **Decided not to build**: a "connection lost" banner on the logs (the event stream does not tell the page it is down). A
   dropped stream reconnects by itself and every view reloads on `ready`; it is not worth an indicator of its own.
 
+## Sign-in (OIDC)
+
+The web UI can sign in through an OpenID Connect provider (`oidc-config.ts`, `oidc.ts`, `oidc-routes.ts`,
+`identities.ts`; `SettingsSignIn.svelte`, `lib/sso.ts`; the user guide is `docs/10-single-sign-on.md`). The API key stays
+and works everywhere; **only the one identity linked to the owner's account opens a session**.
+
+- **Accounts are one line** (`accounts`, migration `server:006`): the owner is id 1 (`OWNER_ACCOUNT_ID`), made by the
+  migration even on a new base. A session says whose it is and how it was opened (`account_id`, `method` `key` | `oidc`,
+  `sessionOf`). `setApiKey` still empties `sessions`, so replacing the key signs the OIDC sessions out too.
+- **An identity is the issuer, a claim and its value, plus the provider's `sub`** (`account_identities`, one per account
+  for now): the owner can read the claim (`usernameClaim`, `preferred_username` by default, theirs to choose), but a claim
+  can be edited or reused, so the `sub` of the ID token is kept when the link is made (`subject`, never typed by the owner)
+  and must match at every sign-in: the same name under another `sub` is refused (`auth.oidc-subject-changed`, a warn
+  under `auth`, counted like a wrong key), and only a new link made from a session changes it. Changing the issuer or
+  the claim, or removing the block, drops the links (`dropStaleIdentities`, `unlinkAll`) and ends the sessions the
+  provider opened (`endOidcSessions`); so does unlinking.
+- **The link travels in the transaction, not in the cookie.** The provider's redirect back is a cross-site navigation, so
+  the `Strict` session cookie is not sent to `/callback`: `start` reads the session (same origin) and keeps `accountId` in
+  the transaction (`OidcTransactions`, in memory, 10 min, 100 at most, one use per `state`); `callback` trusts only the
+  `state` and the `kinoshelf_oidc` cookie (`Lax`, `Path=/api/auth/oidc`, cleared as soon as the callback ran). The session
+  cookie it then sets stays `Strict` and follows the page's own requests (an e2e writes after the redirect to prove it).
+- **`start` and `callback` are navigations**: they never answer JSON, a refusal is a 303 back to the page with
+  `?signin-error=<code>` (or `?sso-error=` for a link) and `…-detail`, translated by the web from a **list of known codes**
+  (`ssoErrorOf`: an address is anyone's to write). They are public and outside `sameOrigin`; the `state` is the protection.
+  `return` is a path of this server only (`safeReturn`), or `/`: anything else is an open redirect.
+  **A sign-in nobody is signed in for says little** (`PUBLIC_SIGNIN_CODES`, `shownError`): `start` is public, so "not set up",
+  "not linked", "provider unreachable" (with the error text, which names internal addresses) and a missing claim all answer
+  `auth.oidc-failed`; only the attempt limit, an expired transaction, a refused host, the provider's own `error` and a changed
+  `sub` keep their code. The cause (code, params, detail) goes to the `auth` log. A link, made from a session, keeps every code.
+  **The public `start` is bounded** (`OidcTransactions`, `OidcClient.discover`): an address (`addressKey`, so an IPv6 /64) holds at
+  most 5 transactions in flight, its own oldest falling first, and when the 100 are taken the address holding most gives one up,
+  so a flood cannot push out the owner's. A provider that could not be reached is not asked again for 5 s (`DISCOVERY_RETRY_MS`:
+  each ask held a request for up to 10 s); changing the settings or the "Test" button forgets it.
+- **The block is all file or all environment** (`oidcSettings`): `KINOSHELF_OIDC_ISSUER` set means every field comes from
+  `KINOSHELF_OIDC_*`, read-only in the Settings, 409 `settings.oidc-from-env`. An incomplete block (no secret) is not
+  usable. `KINOSHELF_PUBLIC_URL` (`http(s)://host[:port]`, checked at start) gives the address the redirect URI and the
+  cookie's `Secure` follow, else `request.protocol://request.host` (so `KINOSHELF_TRUST_PROXY` matters). It is frozen in
+  the transaction and reused when the code is traded. **`start` is public, so the address is not taken from `Host` on trust**: without `KINOSHELF_PUBLIC_URL` or a declared `KINOSHELF_TRUST_PROXY`, a host that is not local (`isLocalHost`, `KINOSHELF_ALLOWED_HOSTS`) is refused with `auth.oidc-host-not-allowed` (`OidcRoutesContext.trustProxy`).
+- **`openid-client` (v6) and `jose` are the exception to "no dependency"**: verifying tokens is not written by hand.
+  `openid-client` does not check the **signature** of an ID token received from the token endpoint (the specification
+  lets TLS stand in), and an issuer on a local network may be plain `http`, so `OidcClient.verifySignature` checks it
+  with `jose` against the published keys; a token signed with the client secret (`HS*`) is refused (Authentik needs a
+  signing key chosen). A test signs with a key the provider does not list.
+- **Never a token or a `code` in a log.** The callback's address holds the `code`: the `http` line writes the path
+  only and Fastify logs no request; never log `request.url` or `request.query` there. The client secret is in `secrets`
+  (`oidcSecrets`). A refused sign-in is a `warn` under `auth` (`ip`, `issuer`, the name) and counts in the `AttemptLimiter`
+  like a wrong key; the cause of a failed verification (a clock out of step looks like an expired token) is in that line.
+- The server's tests use `test/fake-oidc.ts` (breakable one check at a time: audience, nonce, expiry, another key,
+  claims only in user-info, `error=`), the e2e a smaller copy in `e2e/stack.mjs`.
+- **Not built**: signing out at the provider, several accounts or passwords (#18), public clients, an identity header
+  from a proxy. **Checked by hand** on a real Pocket ID; **not checked** on Tinyauth, Authelia or Authentik yet:
+  `docs/10-single-sign-on.md` says so until it is.
+
 ## Activity
 
 The **activity panel** (`ActivityTray.svelte`, bottom right of the `Shell`, `lib/activity.svelte.ts`) lists what the server
@@ -401,8 +500,12 @@ does in the background, on every page: scans, transfers, undos, arrival validati
 compaction, emptying `replaced/`, sending collection images. A pill says how many tasks run; it unfolds to a line per task
 (title, phase, bar, `done of total`, current file, a link to where it is followed).
 
-- **One list, no new state** (`activity.ts`, `activity-sources.ts`, `activity-routes.ts`): `GET /api/activity` is read at each
-  `progress`, `jobs` and `history` event (no new topic, no payload). `Activity` aggregates **sources**, adapters over the
+- **One list, no new state** (`activity.ts`, `activity-sources.ts`, `activity-routes.ts`): the list is **pushed, not read**: the
+  `activity` event carries `{ tasks }` (the shape of `GET /api/activity`, which stays for the CLI and the tests), sent by
+  `ActivityFeed` (`activity-feed.ts`) when it changes, at most twice a second, right after `ready` for a client that
+  connects, and when a finished task is due to leave it (the server looks by itself, so the web keeps no timer and makes
+  no request). The feed looks at the list at **every** `progress`, `jobs` and `history` event, sent or not: a task is only
+  known to have run if someone looked while it did. `Activity` aggregates **sources**, adapters over the
   modules that already hold each task in memory; a task is `{ id, kind, code, params, status, done, total, current, href, error }`,
   `code` and `params` being translated by the web (`web.activity.task.<code>`), never text. **A new background task adds a
   source in `app.ts` and a `code` in `lib/activity.ts` and both catalogs**, or it is invisible outside its own page.
@@ -410,6 +513,24 @@ compaction, emptying `replaced/`, sending collection images. A pill says how man
   panel closes it by hand, and it stays closed until the task runs again); a task a source keeps for its own page (the last
   undo of a batch) is never offered if it was not seen running. A source that forgets a task as it ends (scan, transfer) says
   what became of it in `ended`, from the job or the execution.
+- **Work done per file never loops over a single SQLite write, and a phase that can pass a second is named.** A commit is an
+  `fsync` and `node:sqlite` is synchronous, so a loop of `LibraryItemStore.put` over a few hundred files holds the whole server
+  for as long as the disk takes to acknowledge each one (measured: 1 s for 250 rows on an SSD, with the `work_key` index in
+  place; far more on a NAS pool: the page showed "server unreachable"). Work out each row's final state **in memory** (a movie
+  is touched by its video, its NFO and four images: one write, not six), then write with `LibraryItemStore.apply` (`RowChange`:
+  lots of `WRITE_LOT` rows, one transaction and one regrouping per lot, the loop let through between two); `LibrarySnapshot`'s
+  `transferred`, `arrived`, `undone`, `matched` and `written` do it through a `Draft`, and tell `changed()` once at the end.
+  Likewise `EntryStore.setMatches` / `setDuplicates` for a release, and `DuplicateScope` so its files share what they read of
+  the library. Each such phase says so: `TransferProgress.phase` (`files`, then `library` with its own count),
+  `MatchState.phase` (`metadata`, `files`, `saving`), shown by the activity panel, the library page, the job and the arrival
+  button. **A guard counts the commits themselves** (`Database.autocommits`, `autocommitStatements`: each write outside a transaction;
+  `test/commit-guard.test.ts` runs the same onboarding over 1x and 4x the files and fails, naming the statements, when the count
+  follows the files). A path that must stay one write per file (the journal, `job_entries` resolution: a crash mid-transfer must
+  leave what moved undoable and not transferred twice) is listed there with its reason, nothing else. Disposable or derived data
+  is written in lots: the TMDB cache (`SqliteHttpCache`: kept in memory, one transaction a second or per 200 answers, a
+  thousand a scan otherwise) and the probes (`ProbeQueue`: 25 a transaction, `LibraryItemStore.setProbes`).
+  `test/library-writes.test.ts` counts the regroupings (250 films with six files each: two; a release of 40 episodes:
+  one `setMatches`, one `setDuplicates`, one regrouping): a new per-file path adds its case there.
 - A page keeps its own detailed bar where it has more to say (the phases of a scan in a library); the panel does not replace it.
 
 ## History
@@ -421,7 +542,7 @@ the job: cause, frozen settings, "Send again"). A batch made by the CLI has no j
 
 - **Hidden is not deleted.** A job that finished and moved nothing (an analysis whose files wait in
   Arrivals, or sit in an organized library) is `routine`: left out of the default view, listed with
-  `?all=true` (the "Show every analysis" box), and still in the database until the daily purge
+  the **Analysis** type (`?type=analysis`), and still in the database until the daily purge
   (`purge.ts`) forgets it. The journal is never purged, so any batch stays undoable.
 - **An undo is a background task** (`undo-tasks.ts`, `UndoTasks`): `POST /api/batches/{id}/undo` (`{ dryRun? }`) answers 202
   with the task and `GET /api/batches/{id}/undo` gives `{ undo }`, the latest of the batch (`status` running/done/failed,
@@ -430,6 +551,14 @@ the job: cause, frozen settings, "Send again"). A batch made by the CLI has no j
   second request is a 409 `batch.undo-in-progress`, a batch already undone a 409 `batch.already-undone`. The page, reloaded
   or opened in another tab, finds the bar and locks the buttons; a task already over when it opens is not shown again. The
   final steps (pruning folders, the library snapshot) are one "Finishing…" line: they are not counted.
+- **Reading a long list** (`BatchType`, `BatchFilter`, `history-filters.ts`): a batch has a `type`, the first that applies
+  (`tidy`, `transfer`, `nfo` for an NFO replaced, `images` for an image replaced, else `metadata`), and a `content`
+  (operations by sort), both computed by the journal in one `GROUP BY` (`SqliteJournal` and `MemoryJournal` hold the same
+  rule); a job's type is `analysis`. `GET /api/history` takes `type`, `status`, `since` (included) and `until` (excluded); the
+  journal narrows what it can (type, done/undone, period) so a page still reads only its own batches (not at all for
+  `analysis`), and the rest (jobs, failed executions) is judged in memory. A batch type leaves the jobs out, and `analysis`
+  leaves the batches out. The web keeps `type`, `status`, `from` and `to` (local days) in the address, groups the lines by
+  local day under headers that fold, and says what a batch did instead of a bare count. **Decided not to build**: a search by work or file name (it means reading the files of every batch, for little gain).
 - Nothing scans on its own: a job comes from a click (scan, `POST /api/jobs`), from the watcher (one per
   release found) or from `kinoshelf submit`.
 - The selected line is in the path (`/history/<id>`, a batch or a job id); `/jobs/:id` no longer exists.
@@ -516,7 +645,11 @@ format follows the Kodi wiki's templates, saved pages are not in the repository)
   (`identity`): a file that differs since (a poster the user replaced, an
   NFO edited by hand or by a player) is kept (`undo.destination-changed`), video included; entries
   journaled before carry none and are trusted. Undo deletes what Kinoshelf made, then prunes only the
-  directories it created. A copy or hardlink whose original is gone (or replaced) is kept
+  directories it created. **Known window, accepted**: `madeByUs` and the undo judge a file by its size and date alone (and
+  `moveAcrossDevices` by its size), so a file replaced by another of the same size and date between the check and the
+  write goes unseen; the backup is kept, and the journal says what was done. A key from `KINOSHELF_API_KEY` is checked for
+  length only (32 at least) and stored as an unsalted SHA-256, which suits a random key (`openssl rand -base64 32`, what the
+  docs say) and not a chosen phrase. A copy or hardlink whose original is gone (or replaced) is kept
   (`undo.last-copy`): it is the only one left. An undo that fails partway marks the entries it did
   revert, and a retry leaves them alone. Images come with `ImageSize` (`preview`, `standard`, `original`; `size`
   in the profile, `standard` by default and `original` for a fanart or a logo) through `provider.imageUrl`.
@@ -560,7 +693,7 @@ format follows the Kodi wiki's templates, saved pages are not in the repository)
   background and logo of a movie, or of a show (its own folder, never a season's; a season's poster is
   out), and the thumbnail of an episode (below). `GET .../images` lists what TMDB offers in **every language** (`MetadataProvider.listImages`, no
   `include_image_language`, in TMDB's order: the web sorts by the library's language and filters by language) and what is in place; `POST` writes one to three images as one batch.
-  The page of a work says whether to offer it (`images` of `GET .../items/:itemId` and `.../shows/:tmdbId`:
+  The page of a work says whether to offer it (`images` of `GET .../items/:itemId/presence` and `.../shows/:tmdbId/presence`:
   which files are on the disk, `null` when the profile writes none or the work has no folder of its own;
   the list's `poster`/`fanart`/`logo` flags mean "nothing planned is missing" and say nothing of the disk).
   - **A replacement is an explicit, journaled operation, apart from the pipeline.** `replaceAtomic`
@@ -578,7 +711,7 @@ format follows the Kodi wiki's templates, saved pages are not in the repository)
     redirections, 15 s, 20 MB. Addresses on the local network are refused by default
     (`allowLocalImageUrls` in `config.yaml`, Settings › Processing; no variable, so no 409). The check
     is on the **resolved IP at connection time** (`lookup` of `http.request`, not `fetch`) and at every
-    redirection. `POST .../images/preview` downloads the same way, for the dialog, and keeps nothing;
+    redirection. Only global IPv6 (`2000::/3`) is public: NAT64, Teredo and site-local are refused whole, and 6to4 is judged by the IPv4 it carries (`isLocalAddress`). `POST .../images/preview` downloads the same way, for the dialog, and keeps nothing;
     it answers with the image as a `data:` address, the only foreign thing the page's policy allows.
     Every image is downloaded before any is written: one failure changes nothing.
 - **An episode's thumbnail** (`kind: episode-thumb`, `<video>-thumb.jpg` beside the video, one per version): TMDB's
@@ -641,6 +774,13 @@ section or bulk action (`hasCollections`, `library.collections` of `GET .../item
 - **The rows carry it** (`library_items.collection_key|name|total`, refreshed by `regroup`, so every write path
   keeps them right): `tmdb:<id>` or `custom:<normalized name>` (the name folded as `sort_key` does). What the library holds of a collection is counted when read
   (`HELD`, a movie once whatever its versions), so a film arriving updates the `2/3` with no TMDB call.
+- **A change is a background task** (`WriteTasks`, `collection-tasks.ts`; `collectionWrites` of `lib/collection-write.ts`): reading each
+  movie from TMDB and writing each NFO is long, so `PUT /api/libraries/{id}/collection` and a rename (`POST …/rename`, a `dryRun`
+  of it only counts and answers 200) check first (`CollectionEditor.prepare`: a refusal is the answer), then answer 202 and
+  `GET /api/libraries/{id}/collection/write` follows the latest one of the library (`done`/`total`, `result`, `error`; in
+  memory, announced by `progress`, one per library: 409 `collection.write-in-progress`). It waits while an undo, a tidy-up or
+  a run of IMDb ratings runs (409 `collection.write-busy`), and those wait for it (`rewriting`, `tidyBlocked` in `app.ts`); the
+  activity panel lists it (`write-collections`). The web waits for the task to end (`untilEnded`), so its dialogs keep their shape.
 - **Changing it rewrites NFO, which is the one exception to "never overwritten"** (`CollectionEditor`,
   `PUT /api/libraries/{id}/collection`, `rewriteNfo`): the NFO is generated whole again, and only if Kinoshelf
   wrote it and nobody touched it since (`madeByUs`), else it is `kept` and the answer says so. The old one goes
@@ -680,7 +820,7 @@ section or bulk action (`hasCollections`, `library.collections` of `GET .../item
   `missing` there. **Not checked**: whether a Jellyfin "replace all images" refresh drops the image sent (expected: it
   does, and Kinoshelf cannot see it), and how Plex's TV apps draw a collection's background.
 - **TMDB's own images** (`tmdbImages`: paths, drawn dimmed through `/api/images`, never TMDB's address: the policy refuses it) are only a preview of the default: no choice, nothing to send. "Choose TMDB's images" (`POST .../collections/adopt-tmdb`, a `SendTasks` task of purpose `adopt`, activity code `adopt-collections`) keeps them as the choice of every collection with none, which makes them `pending`; it sends nothing. The paths come with `/collection/{id}` (`collections.poster_path`, `backdrop_path`), so a collection read before migration 002 has none until a movie of it is read again.
-- A collection a server lacks is `missing`; the header's button counts only what can go now (`isDue`) and says how many wait (`isWaiting`), a collection's own button sends again anyway; after each scan of the library and every 15 minutes `retryMissing` looks
+- A collection a server lacks is `missing`; the header's button counts only what can go now (`isDue`) and says how many wait (`isWaiting`), a collection's own button sends again anyway; after each scan of the library `retryMissing` looks
   again, and sends **only what just left `missing`** (the owner approved that image). A `pending` born of a new
   choice is never sent by itself. Kodi is out of scope; the stored images are what a later write to its "Movie Set
   Information Folder" would read.
@@ -739,7 +879,7 @@ one of two kinds, told apart by which of `type` / `into` it has (exactly one):
 
 `threshold` and `watch` are allowed on both. Ids are generated from the name (`libraryId`) and never
 change; two libraries cannot share a source (`library.source-taken`); neither a source nor a job
-path may be `/`, `/proc`, `/sys` or `/dev` (`fs.system-folder`); the config refuses an `into`
+path may be `/`, `/proc`, `/sys`, `/dev`, `/etc` or `/boot` (`fs.system-folder`, judged on the path as written **and** once its links are resolved: `isSystemFolder`, `resolvedPath`), and a source may not hold the config folder or lie in it (`library.source-in-config`); sources are compared by `realpath` (overlap, same folder) but stored with `resolve` only (no `..`, no trailing slash), so a mount reached through a link keeps the name its owner gave; the config refuses an `into`
 that names a missing library or one of the wrong type (`library.invalid` in the API), and the API
 refuses to delete a library an arrival folder points at (`library.in-use`). There is no global
 `destination`: `resolveSettings` sends a kind to the first library of its type unless a flag or
@@ -784,6 +924,23 @@ refuses to delete a library an arrival folder points at (`library.in-use`). Ther
   again (`work_destinations` is gone). Once a job is stored,
   `Service.planArrivals` plans each file matched with confidence again for the library it goes to
   (the analysis used the global profile); a file left unmatched keeps waiting.
+- **Files gone from the disk** (`Service.setAsideGone`, started by `POST /api/watch/scan` with `all`, in the background, one at a
+  time, `app.ts`): a waiting arrival whose file the disk says is absent (`lstat` `ENOENT`/`ENOTDIR`, never another error or a silence
+  of 30 s) is resolved `ignored`, nothing journaled, one `watcher` log line and one `arrivals` event; "Check all" brings back what is
+  there again. An arrival folder that is itself gone (an unmounted share) leaves its files alone, and so do a held file or a release
+  being validated. It is not run at start, nor on a plain "Check now".
+- **Replacing a file** (`replace: { criteria, keep }` of a typed library; `core/src/planning/replacement.ts`, server
+  `replacing.ts`; off unless set). Only for an arrival whose work the library holds in **one** file covering exactly the
+  same episodes: versions, a worse file, a tie or an unreadable deciding criterion are a human's (`other-version`). The
+  plan carries it (`PlanItem.replaces`, with the old file's size and date), so no migration: `ASKS_A_HUMAN` lets such an
+  entry be `ready`. The executor re-checks the old file, **renames** it (never copies) to
+  `<library>/.kinoshelf-replaced/` (with `.ignore` for Jellyfin, `.plexignore` for Plex and
+  `.nomedia` for Kodi), its subtitles, NFO and thumbnail to `<config>/replaced/`, journals
+  them as `removed` before the transfer, and puts everything back if the video does not come. With `keep: false` the
+  video waits under `.<uuid>.kinoshelf-old` and is deleted once the new one is there: **the one deletion besides "Empty
+  replaced/"**, which also empties the libraries' folders; undo says `undo.replaced-deleted`. A batch with a replaced
+  video is a `transfer`, not a `tidy`; undoing one rescans the folder. **Not checked** on real players: that Plex,
+  Jellyfin and Kodi leave the hidden folder alone.
 - **Arrivals already in the library** (`duplicates.ts`, `entry-sql.ts`; `job_entries.duplicate_*`): once an arrival's plan is
   final (`planArrivals`) and after each validation (`runMatch`), `DuplicateFinder.verdict` compares it with the snapshot of
   its destination library: same `tmdb_id` (an episode: same season and overlapping `episode`..`episodeEnd`), then `same-file`
@@ -822,8 +979,41 @@ refuses to delete a library an arrival folder points at (`library.in-use`). Ther
   `?query`, `router.setQuery` changes it in place, with no history entry). The state filter of a library and of
   Arrivals is `?state=…` (`oneOf` drops a value the filter does not know). The open tree of a series is too: `?open=<tmdb ids>` for the
   shows and `?seasons=<tmdb id>:<season>,…` for the seasons (`listOf`/`listParam`).
-- **Events** (`GET /api/events`): the payload-less topics are `jobs` (queued, started, ended), `progress`, `arrivals` (files waiting for a human changed:
-  match, ignore, cancel, a job ending), `history`, `settings`, and `ready` on each (re)connection.
+- **Events** (`GET /api/events`): the topics are `jobs` (queued, started, ended), `progress`, `arrivals` (files waiting for a human changed:
+  match, ignore, cancel, a job ending), `history`, `settings`, `logs`, `tmdb`, `health`, `activity`, and `ready` on each (re)connection.
+  **What an event carries follows these rules** (written at the head of `events.ts`; `EventBus`, `Stream`, `refetchOn`, `concerns`):
+  - **A small state the same for every client travels whole**, and the client makes no call: the activity (`activity`).
+    Candidates: the navigation's counters (arrivals waiting, health errors).
+  - **A list or a view each client shapes for itself** (filtered, sorted, paged) **only says that it changed, with its scope**
+    (`EventScope`: `libraryIds` for a library organized in place, `folderIds` for an arrival folder, `jobIds`, `entryIds`,
+    whichever the emitter knows; `data: {}` when it knows none, which means _everything_). A view reloads only when the scope
+    names what it shows (`concerns`, `lib/event-scope.ts`). The REST shape stays the only source of truth for these views.
+    An emitter that does not know its scope says nothing: never guess one. The analysis of an arrival folder names the folder
+    (`folderIds`, `scopeOfJob` in `app.ts`) and a library never; **its transfer, and any job of a path sent by hand, names
+    neither**, since its files land in libraries nobody can name. `Shell`'s counter and Arrivals read `affectsArrivals` (no
+    scope, or a folder): a scan of a library organized in place is none of their business. `History` and `Libraries` show every
+    job and library, so they sort nothing. The contract (format, `activity` after `ready`, limits) is the description of
+    `GET /api/events` and is held by `test/events.test.ts` and `test/event-scopes.test.ts`, over the stream, not by the internals.
+  - **A frequent event is limited at the source** (twice a second at most: `ProgressTracker`, `ActivityFeed`, `logs`),
+    the scopes gathered during the interval sent together. Never emit `progress` per file; go through
+    `progress.announce(scope)`.
+  - **A reload an event triggers makes one call at a time**, with one retry if an event came during the call
+    (`refetchGate`: `refetchOn`, `resource`, `onTopicsGated`; `untilEnded` has the same model). A bare `onTopics` listener
+    must never ask the server.
+  - **A `progress` subscriber sorts by scope** or listens only while a task it shows is running.
+  - **Two guards make these rules fail instead of being forgotten.** `test/event-scope-guard.test.ts` lists every
+    `events.emit(…)` of a list topic with no scope, each with its reason: a new one fails until it names its scope
+    (`emitIn`) or is added there with a justification. ESLint forbids a bare `onTopics` in the web (`no-restricted-syntax`):
+    what asks the server goes through `refetchOn`, `resource` or `onTopicsGated`; a use that makes no request carries an
+    `eslint-disable` with the reason.
+  - **A new subscriber is measured**: the e2e `zz-request-budget` spec (a scan runs, each main page is left alone) fails above
+    3 requests a page (0 for the page of a finished job and of a library the scan is not about), when two requests to one URL
+    are in flight together, or when the scanned library's own list is read before its scan ends.
+  - **The server's event loop is measured too** (`loop-delay.ts`, `LoopMonitor`): a job logs under `scan` how long it held the
+    loop, by phase (`debug`, `warn` past 200 ms). **A synchronous stretch over 100 ms is cut into slices** (`setImmediate`, as
+    the parser does) and a long run of inserts into lots in one transaction. A chain of promises that settle at once (answers
+    from a cache) never lets the loop reach its timers either: `mapLimited` yields every 20 ms. `KINOSHELF_BENCH=1 pnpm vitest
+run test/loop-bench.test.ts` replays an onboarding of 4 400 files and prints the figures (before: 1.6 s held; after: 0.08 s).
 - **Snapshot** (`library_items`, `library-items.ts`): what a typed library holds,
   as its last scan saw it (title, year, tmdb id, state, presence of NFO / poster / fanart / logo / thumb, entry id).
   Replaced as a whole when a scan of the whole source ends, then patched by path after a transfer,
@@ -864,7 +1054,9 @@ refuses to delete a library an arrival folder points at (`library.in-use`). Ther
   counts shows, not files, and is not a filter of `GET .../items`: it narrows `.../shows?missing=true`.
   The NFO column of an episode is its own `<file>.nfo`. The show's files (`tvshow.nfo`, poster, fanart, logo) and
   a season's poster are looked for **on the disk** by `SeriesFiles` (`series-files.ts`, `series_files`, disposable) once a series library's rows change (scan, transfer, undo, startup), in
-  one go for the burst, then emit `history`: `GET .../shows` gives `nfo`/`poster`/`fanart`/`logo` per show and
+  one go for the burst (16 shows at once; **a share that stops answering holds libuv's 4 threads**, and with them every other
+  asynchronous file call of the server, since the 60 s timeout frees the pass and not the `access`: a known limit of the platform,
+  `UV_THREADPOOL_SIZE` is the knob), then emit `history`: `GET .../shows` gives `nfo`/`poster`/`fanart`/`logo` per show and
   `GET .../shows/:tmdbId` a `poster` per season, `null` when the profile writes no such file, when no video
   of the show is in place yet (its folder is unknown) or before it was looked at. The planner cannot say it:
   it leaves out what exists, and keeps a show-level file on one episode only (`shareCompanions`). `missing-show-files` is a tree filter (it counts shows, like `missing-episodes`): `GET .../shows?incomplete=true`
@@ -897,28 +1089,33 @@ refuses to delete a library an arrival folder points at (`library.in-use`). Ther
   edited since, or one that was never ours, is skipped as taken; so is any without `backupDir`). Such a plan
   leaves the item `incomplete`, so it shows under "Refresh". "Send again" of a failed correction scans
   without the choice (the job's candidate is not in the API).
-- **Rename and refresh** (`POST /api/libraries/:id/execute`, body `{ items, dryRun? }`): the items are
-  the `id`s of the library's list. The server finds each one's entry and scan job (`entryId`,
-  `scan_job_id` of its row), keeps what is still executable, and runs one plan per job under one batch
-  (the same machinery as `POST /api/plans/:id/execute`; nothing new is planned). "Rename" is the
-  items in state `rename`, "Refresh" those in state `incomplete`: the scan already planned only the
-  missing `write-file`/`download` operations for a video that is in place, so refreshing never
-  overwrites anything and never re-reads TMDB for what is there. A video in place with any write
-  still planned is `incomplete` (`describe`, `library-items.ts`), not only one whose own flags (NFO,
-  poster, fanart, logo) are false: the files of a show and its seasons' posters go with its first
-  episode and have no flag, and a show lacking only those would otherwise have no box to refresh it.
-  A dry run answers 200 with the
-  report (entries are the items' `entryId`) and `skipped` (nothing to do: done, never scanned,
-  unknown); otherwise 202 with the executions, and the batch shows in the history and can be undone.
-  409 `library.nothing-to-do` when nothing is left. The web's "Rename preview" dialog (`RunDialog`)
-  is the dry run, then the run. Rows added by an arrival carry no entry: they have nothing to run.
-  With `version: true` the chosen movies and episodes are planned again with `applyVersion`,
-  named with their label though already in place (a `move` in the same folder, undoable); the size
-  is the request's `screenSize` when given, else the one in the stored `parsed` of the scan, so
-  without either (an older scan, a name with no size) the file is read with ffprobe when the
-  setting is on, else refused
-  (409 `library.version-unavailable` when all are, else `skipped`). A dry run changes nothing; the run
-  stores the new plans (`commitVersions`) then queues the execution as any other.
+- **Organize, Complete and the version rename plan again at the click** (`POST /api/libraries/:id/execute`, body
+  `{ items, dryRun?, version?, screenSize? }`; `library-plan-tasks.ts`, `Service.planLive`; `lib/library-plan.ts`, `RunDialog`): the
+  items are the `id`s of the library's list. The scan's plan is **not** replayed: a subtitle added, a file moved or
+  gone since the scan would make the preview lie. The request checks what is cheap (`library.not-typed`, `library.transfer-in-progress`,
+  `library.plan-in-progress`, `library.nothing-to-do` when no item can still run) and answers **202 with a task**
+  (`GET /api/libraries/{id}/execute` follows the latest of the library: `done`/`total`/`current`, then the `report` of a
+  `dryRun` or the `executions` queued, `skipped`, or the `error`; in memory, announced by `progress`, an activity
+  `plan-library`/`plan-library-check`), since reading the disk and asking TMDB for each work lasts. The task asks the
+  server which items it may run (`executableIds`: "Organize" is the items to rename, "Complete" those `incomplete`; `versionableIds`
+  for a version), reads each one's path from the library's row (not from the scan's entry), leaves out a file the disk no longer
+  has, and plans a work's files **together** (`planGroup`, so a show's own files go with one episode, not each). What has
+  something to do is stored (`commitPlans`, `to-rename`) then queued as any execution (the History shows the batch, undoable);
+  a check runs `Service.dryRun` over those plans. A conflict, a file already as the profile wants it and a file that is gone
+  go to `skipped`; so does a work the provider cannot give (the others are planned, the cause is a `scan` log line), and only when none can be planned is that cause the task's error. The version rename reads the row's path too. The works are planned four at a time (`WORKS_AT_ONCE`, as many as a scan reads details for): measured with `KINOSHELF_BENCH=1 [KINOSHELF_BENCH_TMDB_MS=30] pnpm vitest run test/live-plan-bench.test.ts --silent=false` (1500 films: 4 s with a warm cache, 15 s when each work costs 30 ms, 51 s one after another; the loop stays free). A run plans again after the preview, so it does what the disk says then. The Arrivals' "Transfer" still
+  replays the stored plan (what the owner validated is what runs). `skipped` also lists items with nothing to do, and 409
+  `library.nothing-to-do` ends the task when none is left. The executor still re-checks every destination before writing.
+  "Complete" is the items in state `incomplete`: the scan planned only the missing `write-file`/`download` operations for a video in place, so completing
+  never overwrites anything. A video in place with any write still planned is `incomplete` (`describe`, `library-items.ts`), not only one
+  whose own flags (NFO, poster, fanart, logo) are false: the files of a show and its seasons' posters go with its first
+  episode and have no flag, and a show lacking only those would otherwise have no box to complete. The web's "Organize
+  preview" dialog (`RunDialog`) is the check, then the run. Rows added by an arrival carry no entry: they have nothing to run.
+  With `version: true` the chosen movies and episodes are planned with `applyVersion`, named with their label though already
+  in place (a `move` in the same folder, undoable); the size is the request's `screenSize` when given, else the one in the stored
+  `parsed` of the scan, so without either (an older scan, a name with no size) the file is read with ffprobe when the
+  setting is on, else refused (409 `library.version-unavailable` when all are, else `skipped`). A check changes nothing; a run stores the new
+  plans then queues the execution as any other. Tests use `h.select` (the harness waits for the task and answers as the
+  route did when synchronous).
 - **A stored plan is as old as its analysis.** Two releases of one movie are two jobs planned before
   either moves, so `Service.prepare` plans a movie or an episode again, against the disk as it is,
   when its main destination exists by the time it runs, or when it says no size and another version of
@@ -930,8 +1127,8 @@ refuses to delete a library an arrival folder points at (`library.in-use`). Ther
   `total`, `current`, `idleSeconds`) while an analysis runs, `null` otherwise. It lives in the
   server's memory (`ProgressTracker`), never in the database: a restart runs the job again from 0.
   `idleSeconds` is the server's clock, so the web can say "still running" past a minute without
-  trusting the browser's. Every change emits the payload-less `progress` event, at most twice a second;
-  only a view showing a scan listens to it, and reads `GET /api/jobs/:id` alone (`jobs` reloads every list).
+  trusting the browser's. Every change emits the `progress` event (scoped to its job and library), at most twice a second;
+  only a view showing that scan (or a transfer) takes it, and reads `GET /api/jobs/:id` alone (`jobs` reloads every list).
   The core reports through `discoverVideos`' `onFound`, and `analyze`'s `onParsing` (names read: synchronous, so
   slices of 20 ms leave the event loop free), `onMatching`, `onProgress` (with the file) and `onPlanning`.
 - **ffprobe** (`probe.ts`): `ProbeQueue` fills `video`, `audio`, `size`, `mtime`, `probed_at` in the
@@ -940,6 +1137,12 @@ refuses to delete a library an arrival folder points at (`library.in-use`). Ther
   path it sees again, so the size and date are what tell a file replaced under the same name: a row
   whose size and date are unchanged costs one `stat` and is not read again. A page's probe jumps the line. Missing `ffprobe` remembers nothing; a file it cannot read is
   remembered empty. Tests use a fake prober; `probe.test.ts` reads a real clip made with `ffmpeg`.
+- **The page of a work never waits for the disk or for a probe.** `GET .../items/:itemId` and `.../shows/:tmdbId` carry what
+  TMDB and the snapshot say; what lies on the disk is read apart: `.../items/:itemId/files` (ffprobe, subtitles),
+  `.../items/:itemId/presence` and `.../shows/:tmdbId/presence` (images, NFO), all with the asynchronous `fs/promises`
+  (a synchronous `stat` held every other request while a busy disk answered). The web asks when the panel is shown and
+  aborts with it (`AbortSignal` of `api.get`: `ItemPanel`, `ShowPanel`, `EpisodePanel`), drawing the list's versions and
+  TMDB's images meanwhile. A new disk read in a handler goes in such a route, never in the page.
 - The folders the watcher uses are `watchedFolders(config)` (the libraries with `watch: true`),
   read-only in the settings; `watch` keeps only `settleSeconds`, `pollSeconds` and `apply`.
 
@@ -976,6 +1179,14 @@ would need one plugin per client. Watching the raw download folder stays out by 
 - `kinoshelf scan <source>` (read-only report), `process <path>` (dry run unless `--apply`),
   `undo` (dry run unless `--apply`). `--json` prints codes and parameters, never translated text.
   Exit codes: 0 ok, 1 a run or an operation failed, 2 bad usage.
+- **`scan`, `process` and `undo` without `--apply` write nothing when they cannot** (`simulationStorage`, `checkJournal` in
+  `cli.ts`, `openConfigDatabaseReadOnly`, `SqliteJournal`'s `readOnly`): `scan` and `process` open the database as usual,
+  so the TMDB cache is kept from one run to the next, and **only when that fails** (a read-only or missing config folder) keep
+  the cache and the journal in memory, saying so on the error output (`notice.read-only-config`); `--apply` never falls back.
+  `undo`'s check opens the database as usual, else read-only (no folder made, no migration), else as a file at rest
+  (`immutable=1`: a WAL database cannot be read in a folder nobody can write, it needs its `-shm`), else reads an empty journal
+  (no database: "Nothing to undo"). The `immutable` read assumes nothing else writes the file, which a read-only folder
+  suggests but cannot promise (a server writing through another mount may be missed).
 - `kinoshelf tidy [--library <id>] [--json]` (`core/src/maintenance/tidy-report.ts`) is a **read-only** report on the
   libraries organized in place (never an arrival folder): the folders holding no video at the depth of a work
   (a movie's folder; a show's or a season's in a series library; deeper ones, `Subs` or `Extras`, belong to a work
@@ -990,8 +1201,8 @@ would need one plugin per client. Watching the raw download folder stays out by 
   `Saw II (2005)`, the longest title winning and a tie finding none; no twin may be a share not
   mounted), and it is still without a video when its files move. Nothing is deleted: each file goes to
   `<config>/replaced/` as a `removed` journal entry, one batch per library, and `kinoshelf undo` puts files and
-  folders back (not over a file that took the place since). A folder holding no file at all goes with no twin and no entry
-  (nothing to keep). History lists such a batch without its files for now.
+  folders back (not over a file that took the place since). A folder holding no file at all needs its twin like any other (an unmounted share is an empty
+  folder, and its mount point must stay) and goes with no entry (nothing to keep). History lists such a batch without its files for now.
   A dry run opens no database (the config folder may be read-only), so it cannot know the journal's files:
   `--apply` is where the `ours` check applies. `--files` (`tidy-foreign.ts`, movie libraries) deals with metadata named after the video: an image whose
   Kinoshelf name is absent is renamed to it (a journaled `move` in place), one whose name is there is taken aside

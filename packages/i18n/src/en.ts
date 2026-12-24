@@ -47,7 +47,10 @@ export const en = {
   'error.profile.unknown-variable': 'Unknown variable {variable} in {field}.',
   'error.profile.yaml-syntax': 'The profile is not valid YAML: {detail}',
   'error.provider.foreign-id': 'An id from provider "{received}" cannot be used with "{expected}".',
+  'error.replace.changed':
+    'The file to replace has changed since it was compared, so it was left alone: {path}',
   'error.source.missing': 'Source file not found: {path}',
+  'error.source.symlink': 'The source is a symbolic link, which is never followed: {path}',
   'error.template.empty-segment':
     'The name template produced an empty folder or file name: {template}',
   'error.template.invalid-escape':
@@ -77,6 +80,8 @@ export const en = {
   'error.config.dir-not-writable':
     'Cannot write to the config directory {path} (running as uid {uid}). Make it writable for that user.',
   'error.config.invalid': 'Invalid configuration file {path}: {detail}',
+  'error.undo.replaced-deleted':
+    'This replaced video was deleted, as its library is set to: it cannot be brought back ({path}).',
   'error.undo.backup-missing':
     'The image that was there before is no longer kept ({path}): it cannot be put back.',
   'error.undo.destination-changed':
@@ -119,6 +124,8 @@ export const en = {
   'summary.line':
     'Summary: {compliant} in place, {toRename} to organize, {conflict} held back, {ambiguous} ambiguous, {unrecognized} unrecognized.',
   'notice.scan': 'Read-only scan. Use "process --apply" to organize these files.',
+  'notice.read-only-config':
+    'Nothing can be written in {path}: this run keeps its TMDB answers in memory and does not know what earlier runs wrote.',
   'notice.dry-run': 'Dry run: nothing was written. Add --apply to execute.',
 
   'apply.header': 'Executing batch {batch}',
@@ -301,6 +308,12 @@ export const en = {
     'The first key can only be created through a local address (an IP address, localhost, or a name such as nas.local). To use {host}, add it to KINOSHELF_ALLOWED_HOSTS.',
   'error.auth.unauthorized': 'Wrong API key, or your session has expired.',
   'error.batch.already-undone': 'This batch was already undone.',
+  'error.batch.execution-running':
+    'This batch is still being written: wait for the transfer to end before undoing it.',
+  'error.batch.maintenance-running':
+    'Files are being rewritten (a tidy-up or a change of NFO): wait for it to end before undoing a batch.',
+  'error.batch.another-undo-running':
+    'Another batch is being undone: wait for it to end before undoing a second one.',
   'error.batch.undo-in-progress': 'This batch is already being undone.',
   'error.fs.not-a-directory': '{path} is a file, not a folder.',
   'error.fs.not-absolute': 'A path must be absolute (it starts with /).',
@@ -335,6 +348,10 @@ export const en = {
   'error.library.invalid': 'This library is not valid: {detail}',
   'error.library.no-collections':
     'This library writes no NFO, so it has no collections: nothing would tell the player.',
+  'error.library.no-nfo': 'This library writes no NFO: there is none to write again.',
+  'error.nfo.regenerate-in-progress': 'The NFO of this library are already being written again.',
+  'error.nfo.regenerate-busy':
+    'A scan, a transfer, a tidy-up, an undo or another change of NFO is running: wait for it to end before writing the NFO again.',
   'error.collection.name-required': 'Give the collection a name.',
   'error.collection.not-found': 'This collection is not in the library.',
   'error.collection.not-custom': 'Only a collection of your own can be renamed.',
@@ -353,6 +370,7 @@ export const en = {
     'This folder is not inside the library (or is the library itself: scan the library instead).',
   'error.library.transfer-in-progress':
     'A transfer already holds some of these items. Wait for it to end before running them again.',
+  'error.library.plan-in-progress': 'This library is already being prepared. Wait for it to end.',
   'error.maintenance.replaced-busy':
     'A scan, a transfer, a tidy-up, an undo or another emptying is running: wait for it to end before emptying the files set aside.',
   'error.maintenance.imdb-busy':
@@ -365,6 +383,14 @@ export const en = {
     'The IMDb ratings are not downloaded yet: try again once the download has ended.',
   'error.maintenance.busy':
     'A scan or a transfer is running: the database cannot be compacted now. Try again when it ends.',
+  'error.collection.write-in-progress':
+    'The collections of this library are already being changed: wait for it to end.',
+  'error.collection.write-busy':
+    'An undo, a tidy-up or an IMDb rating run is going on: it would rewrite the same files. Try again when it ends.',
+  'error.maintenance.tidy-busy':
+    'A scan, a transfer, an undo or an IMDb rating run is going on: the tidy-up would move files under it. Try again when it ends.',
+  'error.maintenance.metadata-still-written':
+    'This library still writes metadata: set its metadata to none first, or the files would be written again.',
   'error.maintenance.database-task-running':
     'A backup or a compaction of the database is already running.',
   'error.maintenance.vacuum-failed':
@@ -375,6 +401,8 @@ export const en = {
   'error.library.source-taken': 'The library “{name}” already reads this folder.',
   'error.library.source-overlaps':
     'This folder overlaps the one of “{name}”: one contains the other. Declare each folder on its own, without nesting (for example /media/movies as a library, not /media).',
+  'error.library.source-in-config':
+    'This folder holds Raidtech Organizer’s own data (the database, the backups, the files set aside) or lies inside it: choose a media folder.',
   'error.library.wrong-type': 'The library “{name}” does not hold this kind of work.',
   'error.queue.entry-not-found': 'This file is not in the queue any more.',
   'error.queue.entry-held': 'A transfer of this file is waiting or running: wait for it to end.',
@@ -382,6 +410,8 @@ export const en = {
   'error.queue.match-unknown': 'No validation of this file is known.',
   'error.queue.not-duplicate':
     'The library does not hold this file: there is nothing to process anyway.',
+  'error.queue.no-unknown-episode':
+    'No file of this release has an episode TMDB does not know: there is nothing to accept.',
   'error.queue.entry-resolved': 'This file was already handled ({resolution}).',
   'error.request.invalid': 'The request was refused: {detail}',
   'error.request.not-found': 'Nothing at this address.',
@@ -390,6 +420,24 @@ export const en = {
     'The API key is set by KINOSHELF_API_KEY, which would put it back at the next start. Change the variable instead.',
   'error.settings.tmdb-key-from-env':
     'The TMDB key is set by TMDB_API_KEY, which takes precedence over config.yaml. Change or remove the variable instead.',
+  'error.settings.oidc-from-env':
+    'Single sign-on is set by the KINOSHELF_OIDC_* variables, which take precedence over config.yaml. Change or remove the variables instead.',
+  'error.auth.oidc-claim-missing':
+    'The provider did not send “{claim}”, which names you here. Check the claim set in the settings.',
+  'error.auth.oidc-expired': 'This sign-in took too long or was already used. Start it again.',
+  'error.auth.oidc-failed':
+    'The sign-in could not be completed. The reason is in the log (System › Logs); a clock that is out of step on this server is a common one.',
+  'error.auth.oidc-host-not-allowed':
+    'Raidtech Organizer was reached through an address it cannot trust to come back to. Set KINOSHELF_PUBLIC_URL to the address you use (or open it through a local name or IP address), then try again.',
+  'error.auth.oidc-insecure-issuer':
+    'The provider’s address ({host}) is plain HTTP and not a local one. Use HTTPS.',
+  'error.auth.oidc-not-configured': 'Single sign-on is not set up.',
+  'error.auth.oidc-not-linked':
+    'This account at the provider is not linked to Raidtech Organizer. Sign in with the API key, then link it in the settings.',
+  'error.auth.oidc-subject-changed':
+    'This name is linked to Raidtech Organizer, but the provider now gives it to another identity. Sign in with the API key, then link your account again in the settings.',
+  'error.auth.oidc-provider-error': 'The provider refused the sign-in ({error}).',
+  'error.auth.oidc-unreachable': 'The provider cannot be reached ({detail}).',
   'error.plex.not-signed-in': 'Plex no longer accepts this sign-in. Sign in again.',
   'error.plex.pin-unknown': 'This Plex sign-in is no longer valid. Start it again.',
   'error.plex.unreachable': 'plex.tv cannot be reached ({detail}). Try again in a moment.',
@@ -469,6 +517,37 @@ export const en = {
   'web.maintenance.imdb-nfo.state.ready': 'The ratings file is ready.',
   'web.maintenance.imdb-nfo.done':
     '{count, plural, =0 {No NFO updated} one {# NFO updated} other {# NFOs updated}} · already there: {already} · no rating: {noRating} · left as they are: {kept}',
+  'web.nfo-regenerate.title': 'Write the NFO again',
+  'web.nfo-regenerate.intro':
+    'Writes the NFO of a library again from what TMDB says today, so what was added since (a rating, tags, the age rating, a change of language) reaches the files already written. An NFO edited by hand or by a player is left as it is.',
+  'web.nfo-regenerate.library.intro':
+    'The History undoes a run: the old NFO are kept. Check first to see what would change.',
+  'web.nfo-regenerate.check': 'Check',
+  'web.nfo-regenerate.run': 'Write again…',
+  'web.nfo-regenerate.confirm': 'Write the NFO again',
+  'web.nfo-regenerate.does':
+    'Generates the NFO of {name} again from TMDB: each movie’s, each show’s and each episode’s.',
+  'web.nfo-regenerate.keeps':
+    'An NFO that was not written by Raidtech Organizer, or that someone or a player (Jellyfin, Kodi) edited since, is left as it is. The old NFO are kept and the History undoes the run.',
+  'web.nfo-regenerate.running': '{done} of {total} works',
+  'web.nfo-regenerate.checked': 'Checked: {summary}',
+  'web.nfo-regenerate.history': 'See the batch',
+  'web.nfo-regenerate.rewritten.todo':
+    '{count, plural, one {# NFO would be rewritten} other {# NFO would be rewritten}}',
+  'web.nfo-regenerate.rewritten.done':
+    '{count, plural, one {# NFO rewritten} other {# NFO rewritten}}',
+  'web.nfo-regenerate.unchanged':
+    '{count, plural, one {# already up to date} other {# already up to date}}',
+  'web.nfo-regenerate.kept': '{count, plural, one {# left as it is} other {# left as they are}}',
+  'web.nfo-regenerate.missing':
+    '{count, plural, one {# not written yet} other {# not written yet}}',
+  'web.nfo-regenerate.unknown':
+    '{count, plural, one {# work unknown to TMDB} other {# works unknown to TMDB}}',
+  'web.nfo-regenerate.nothing': 'Nothing to write again.',
+  'web.nfo-regenerate.none': 'No library writes NFO.',
+  'web.nfo-regenerate.button': 'Write the NFO again',
+  'web.nfo-regenerate.hint':
+    'Generates this work’s NFO again from what TMDB says today. An NFO edited since is left as it is; the History undoes it.',
   'web.imdb-nfo.button': 'Add the IMDb rating to the NFO',
   'web.imdb-nfo.hint':
     'Writes the NFO again with IMDb’s rating, if Raidtech Organizer wrote it and nobody edited it since. The old file is kept and the History can undo it.',
@@ -524,7 +603,7 @@ export const en = {
   'web.maintenance.replaced.button.all': 'Empty all',
   'web.maintenance.replaced.confirm.title': 'Empty replaced/',
   'web.maintenance.replaced.does':
-    'Permanently deletes {count, plural, one {# file} other {# files}} ({size}) from the configuration’s replaced/ folder: what the tidy-up, image replacements and collections set aside there. Videos are never in it.',
+    'Permanently deletes {count, plural, one {# file} other {# files}} ({size}) set aside: what the tidy-up, image replacements and collections put in the configuration’s replaced/ folder, and the videos replaced in your libraries (.kinoshelf-replaced).',
   'web.maintenance.replaced.batches':
     '{count, plural, =0 {No batch of the History depends on them.} one {One batch of the History will no longer be able to restore all its files.} other {# batches of the History will no longer be able to restore all their files.}}',
   'web.maintenance.replaced.undo':
@@ -571,6 +650,19 @@ export const en = {
   'web.maintenance.progress.subtitles': 'Videos: {done} of {total}',
   'web.maintenance.confirm.subtitles':
     '{count, plural, one {# subtitle brought next to its video} other {# subtitles brought next to their video}}',
+  'web.maintenance.metadata':
+    'Also set aside the NFO and images Raidtech Organizer wrote (this library no longer writes any)',
+  'web.maintenance.metadata.hint':
+    'Only the files Raidtech Organizer made and nobody edited since. A file you changed, or that another tool wrote, stays where it is.',
+  'web.maintenance.metadata.todo':
+    '{count, plural, one {# metadata file to set aside} other {# metadata files to set aside}}',
+  'web.maintenance.metadata.done':
+    '{count, plural, one {# metadata file set aside} other {# metadata files set aside}}',
+  'web.maintenance.metadata.kept':
+    '{count, plural, one {# metadata file stays: it was edited since} other {# metadata files stay: they were edited since}}',
+  'web.maintenance.progress.metadata': 'Metadata files: {done} of {total}',
+  'web.maintenance.confirm.metadata':
+    '{count, plural, one {# metadata file set aside} other {# metadata files set aside}}',
   'web.maintenance.report': 'Analysis',
   'web.maintenance.result': 'Done on {date}.',
   'web.maintenance.nothing': 'Nothing to tidy.',
@@ -782,8 +874,11 @@ export const en = {
   'web.logs.period.1h': 'Last hour',
   'web.logs.period.24h': 'Last 24 hours',
   'web.logs.period.all': 'Everything kept',
+  'web.logs.size': 'Lines per page',
   'web.logs.follow': 'Follow live',
   'web.logs.shown': '{count, plural, one {# line shown} other {# lines shown}}',
+  'web.logs.shown-of': '{count} of {total, plural, one {# matching line} other {# matching lines}}',
+  'web.logs.older': 'Show {count, plural, one {# older line} other {# older lines}}',
   'web.logs.download': 'Download',
   'web.logs.new': '{count, plural, one {# new line} other {# new lines}} · resume following',
   'web.logs.list': 'Log entries, newest first',
@@ -831,6 +926,9 @@ export const en = {
   'web.library.never.body': 'Update from the source to list what it holds.',
   'web.library.failed': 'The last scan of {name} failed.',
   'web.library.failed.link': 'See the history',
+  'web.library.left-out':
+    'The last scan of {name} left out {count} video(s) far smaller than the others in their folder (samples?).',
+  'web.library.left-out.link': 'See which',
   'web.library.filter.all': 'All',
   'web.library.todo.label': 'To handle',
   'web.library.nothing': 'Nothing to handle',
@@ -912,6 +1010,7 @@ export const en = {
     'Only the NFO is written again, no file is moved. Plex and Jellyfin create the collection from the <set> tag.',
   'web.collection.done':
     'Collection changed · {rewritten, plural, one {# NFO rewritten} other {# NFOs rewritten}}',
+  'web.collection.unchanged': 'Nothing to change: the NFO already says this',
   'web.collection.kept': 'left as they are, edited since: {kept}',
   'web.collection.missing': 'not written yet, use “Refresh”: {missing}',
   'web.collections.view.label': 'View',
@@ -936,6 +1035,8 @@ export const en = {
   'web.collections.send.nothing': 'Nothing to send.',
   'web.collections.send.one': 'Send to {servers}',
   'web.collections.send.none': 'Nothing to send',
+  'web.collections.lone':
+    'Plex and Jellyfin only create a collection once the library holds two of its movies: nothing is sent until then.',
   'web.collections.empty':
     'No collection in this library. A movie is in one as soon as TMDB files it in a saga, or you file it in a collection of your own.',
   'web.collections.empty.filtered': 'No collection matches this filter.',
@@ -1023,6 +1124,7 @@ export const en = {
   'web.library.shows.missing': 'Missing: {count}',
   'web.library.shows.open': 'Show the seasons of {title}',
   'web.library.shows.close': 'Hide the seasons of {title}',
+  'web.library.shows.collapseAll': 'Collapse all',
   'web.library.shows.page': 'Open the page of {title}',
   'web.library.shows.undetermined': 'TMDB did not answer: the missing episodes cannot be told.',
   'web.library.season': 'Season {season}',
@@ -1062,6 +1164,7 @@ export const en = {
   'web.tip.transfer': 'Moves or copies this file as planned, to its library.',
   'web.tip.ignore':
     'Leaves this file out of the list and of the next scans (Settings › Ignored files shows it again). Nothing is moved or deleted.',
+  'web.tip.help': 'Show the help for this button',
   'web.library.run.size': 'Picture size',
   'web.library.run.size.auto': 'Automatic (file name, then the file itself)',
   'web.library.run.title.refresh': 'Missing files preview',
@@ -1069,6 +1172,7 @@ export const en = {
   'web.library.run.skipped':
     '{count, plural, one {# item has} other {# items have}} nothing to do and {count, plural, one {is} other {are}} left out.',
   'web.library.run.confirm': 'Run',
+  'web.library.run.planning': 'Reading the files… {done} of {total}',
   'web.library.run.running': 'Running…',
   'web.library.run.cancel': 'Cancel',
   'web.library.run.started': 'Started: the batch is in the history.',
@@ -1157,6 +1261,11 @@ export const en = {
   'web.activity.task.empty-replaced': 'Emptying of replaced/',
   'web.activity.task.adopt-collections': 'Choosing the TMDB images of the collections of {name}',
   'web.activity.task.send-collections': 'Sending the collection images of {name}',
+  'web.activity.task.regenerate-nfo': 'Writing the NFO of {name} again',
+  'web.activity.task.regenerate-nfo-check': 'Checking the NFO of {name}',
+  'web.activity.task.write-collections': 'Changing the collections of {name}',
+  'web.activity.task.plan-library': 'Preparing the files of {name}',
+  'web.activity.task.plan-library-check': 'Checking the files of {name}',
   'web.activity.task.scan': 'Scan of {name}',
   'web.activity.task.transfer': 'Transfer of files',
   'web.activity.task.reevaluate': 'Comparing the arrivals with {name}',
@@ -1176,6 +1285,8 @@ export const en = {
   'web.library.progress.found':
     '{count, plural, one {# video found} other {# videos found}} so far',
   'web.library.progress.done': '{done} of {total} identified',
+  'web.library.progress.library': 'Updating the library…',
+  'web.library.progress.library.count': '{done} of {total} files recorded',
   'web.library.progress.stalled': 'Still running: TMDB may be answering slowly.',
   'web.library.present': 'present',
   'web.library.missing': 'missing',
@@ -1192,6 +1303,8 @@ export const en = {
   'web.arrivals.title': 'Arrivals',
   'web.arrivals.intro':
     'Downloads waiting for you: start the transfer of those Raidtech Organizer matched, or choose the work and library of the others.',
+  'web.arrivals.source.label': 'Arrival folder',
+  'web.arrivals.source.all': 'All folders',
   'web.arrivals.filter.label': 'Filter by state',
   'web.arrivals.filter.all': 'All',
   'web.arrivals.filter.ready': 'Ready to transfer',
@@ -1231,10 +1344,10 @@ export const en = {
   'web.arrivals.check.done': 'Releases found: {submitted} submitted, {pending} still settling.',
   'web.arrivals.recheck': 'Analyse everything again',
   'web.arrivals.recheck.hint':
-    'Starts over: every file of the arrival folders is analysed again, except those already waiting here. Useful after emptying a library.',
+    'Starts over: every file of the arrival folders is analysed again, except those already waiting here, and sets aside the waiting files that are no longer on the disk. Useful after emptying a library.',
   'web.arrivals.detect': 'Detect the files already in the libraries',
   'web.arrivals.detect.hint':
-    'Reads each library again, then sets aside the waiting files it already holds. Useful after adding files to a library by hand.',
+    'Reads each library again (with an arrival folder chosen, only the ones it sends to), then sets aside the waiting files it already holds. Useful after adding files to a library by hand.',
   'web.arrivals.detect.done':
     '{count, plural, one {Reading # library} other {Reading # libraries}}: the files already there are set aside when it ends. The activity panel follows it.',
   'web.arrivals.detect.none': 'There is no library to read. Add one in the settings.',
@@ -1295,6 +1408,38 @@ export const en = {
   'web.libraries.mode': 'File mode',
   'web.libraries.mode.hardlink.warning':
     'Source and destination must be on the same file system. Otherwise the operation fails with an explicit error: there is no automatic fallback to a copy.',
+  'web.libraries.invalid.replace': 'Add at least one criterion, or turn replacement off.',
+  'web.libraries.replace': 'Replacing files',
+  'web.libraries.replace.enable': 'Replace a file when a better one arrives',
+  'web.libraries.replace.hint':
+    'The first criterion that tells the two files apart decides; a worse file or a tie is left for you to review. When the library already holds several versions of a movie or an episode, nothing is replaced, whatever the criteria.',
+  'web.libraries.replace.by.resolution': 'Higher resolution',
+  'web.libraries.replace.by.hdr': 'Better HDR',
+  'web.libraries.replace.by.codec': 'Video codec',
+  'web.libraries.replace.by.size': 'File size',
+  'web.libraries.replace.prefer.av1': 'AV1',
+  'web.libraries.replace.prefer.hevc': 'HEVC (H.265)',
+  'web.libraries.replace.prefer.h264': 'H.264',
+  'web.libraries.replace.prefer.larger': 'Larger',
+  'web.libraries.replace.prefer.smaller': 'Smaller',
+  'web.libraries.replace.help.hdr':
+    'HDR shows a wider range of brightness and colours, on a screen that supports it. From best to worst: Dolby Vision, HDR10+, HDR10, HLG, then no HDR (SDR).',
+  'web.libraries.replace.help.codec':
+    'How the video is compressed. HEVC and AV1 take less space than H.264 for the same picture, but not every device plays AV1. The codec chosen here beats every other one; between two others, the next criterion decides.',
+  'web.libraries.replace.resolution.warning':
+    'Warning: with “Higher resolution” not first, a file of a lower resolution can replace a higher one, 1080p over 4K for instance.',
+  'web.libraries.replace.up': 'Move “{name}” up',
+  'web.libraries.replace.down': 'Move “{name}” down',
+  'web.libraries.replace.remove': 'Remove “{name}”',
+  'web.libraries.replace.keep': 'Keep the replaced video',
+  'web.libraries.replace.keep.hint':
+    'It is moved to a hidden folder of this library (.kinoshelf-replaced), without copying it. Undo brings it back, until the Maintenance tab empties the folder.',
+  'web.libraries.replace.delete.warning':
+    'Warning: the replaced video is deleted for good. Unlike everything else Raidtech Organizer does, it cannot be brought back: not by an undo, not from the History. Its subtitles and NFO are still kept.',
+  'web.queue.duplicate.replaces':
+    'Transferring this file replaces the one above, by the criteria of the library.',
+  'web.queue.duplicate.replaces-deletes':
+    'The replaced video will be deleted for good: it cannot be brought back.',
   'web.libraries.threshold': 'Automatic processing threshold',
   'web.libraries.threshold.default': 'Use the default threshold',
   'web.libraries.threshold.hint':
@@ -1469,6 +1614,9 @@ export const en = {
   'web.queue.limit.installment-year': 'The installment number and the year name different films.',
   'web.queue.episode-unknown':
     'TMDB lacks the season and episode of {count, plural, one {# file} other {# files}} of this series: the numbering may differ, or {count, plural, one {it is} other {they are}} not part of it. Check before validating.',
+  'web.queue.episode-accept': 'Accept as is',
+  'web.queue.episode-accept-hint':
+    'Kept for this series: the next scans match these episodes instead of holding them back.',
   'web.queue.no-candidates': 'No candidate. Search by hand below.',
   'web.queue.score': '{score}% match',
   'web.queue.tmdb-link': 'Open the TMDB page (new tab)',
@@ -1499,6 +1647,10 @@ export const en = {
   'web.queue.validate': 'Validate',
   'web.queue.validating': 'Validating…',
   'web.queue.validating.progress': 'Validating… {done}/{total}',
+  'web.queue.validating.files': 'Reading the files… {done}/{total}',
+  'web.queue.validating.saving': 'Saving…',
+  'web.queue.validating.metadata': 'Reading the metadata',
+  'web.queue.validating.reading': 'Reading the files',
   'web.queue.ignore': 'Ignore',
   'web.queue.library': 'Destination library',
   'web.queue.library.none.movie': 'No movie library is set up, so this file cannot be placed.',
@@ -1601,7 +1753,7 @@ export const en = {
     '{count, plural, one {# file set aside} other {# files set aside}}',
   'web.history.extra.removed': 'Set aside',
   'web.history.extras.hint.removed':
-    'Files set aside by a tidy-up: they are kept in Raidtech Organizer’s configuration folder, and undoing the batch puts them back.',
+    'Files set aside by a tidy-up or a replacement: they are kept, and undoing the batch puts them back. A replaced video its library does not keep cannot come back.',
   'web.history.items': 'Files',
   'web.history.extras': 'Metadata written',
   'web.history.extras.hint':
@@ -1638,11 +1790,33 @@ export const en = {
   'web.history.undo.progress.label': 'Undo progress',
   'web.history.undo.result':
     'Batch undone: {undone} restored, {skipped} left in place, {failed} failed.',
-  'web.history.show-all': 'Show every analysis',
-  'web.history.show-all.hint':
-    'Analyses that finished and moved nothing are kept, and only hidden by default.',
+  'web.history.analysis.hint':
+    'Includes the analyses that finished and moved nothing, which the default list hides.',
+  'web.history.type.analysis': 'Analysis',
   'web.history.kind.job': 'Analysis',
   'web.history.routine': 'nothing moved',
+  'web.history.filters.label': 'Filter the history',
+  'web.history.filter.type': 'Type',
+  'web.history.filter.type.all': 'All types',
+  'web.history.filter.status': 'Status',
+  'web.history.filter.status.all': 'Any status',
+  'web.history.filter.from': 'From',
+  'web.history.filter.to': 'To',
+  'web.history.filter.reset': 'Clear the filters',
+  'web.history.filtered-empty': 'No line matches these filters.',
+  'web.history.type.transfer': 'Transfer',
+  'web.history.type.metadata': 'Metadata written',
+  'web.history.type.nfo': 'NFO rewritten',
+  'web.history.type.images': 'Images replaced',
+  'web.history.type.tidy': 'Tidy-up',
+  'web.history.content.transfers':
+    '{count, plural, one {# file transferred} other {# files transferred}}',
+  'web.history.content.nfo': '{count, plural, one {# NFO} other {# NFO}}',
+  'web.history.content.images': '{count, plural, one {# image} other {# images}}',
+  'web.history.content.removed':
+    '{count, plural, one {# file set aside} other {# files set aside}}',
+  'web.history.day.toggle': 'Show or hide {day}',
+  'web.history.day.count': '{count, plural, one {# line} other {# lines}}',
   'web.history.job.title': 'Job {id}',
   'web.history.job.apply': 'Analysis and transfer',
   'web.history.job.analyse': 'Analysis only',
@@ -1657,6 +1831,10 @@ export const en = {
   'web.history.job.settings': 'Open the settings',
   'web.history.job.tech.show': 'Show the technical detail',
   'web.history.job.tech.hide': 'Hide the technical detail',
+  'web.history.job.left-out': 'Left out for their size',
+  'web.history.job.left-out.hint':
+    'These videos are far smaller than the others in their folder (under 5 % of the largest and under 256 MiB), so they were taken for samples or trailers and not read. Nothing was moved or deleted.',
+  'web.history.job.left-out.size': '{size} against {largest}',
   'web.history.job.used': 'Settings used',
   'web.history.job.used.mode': 'Mode',
   'web.history.job.used.destination': 'Destination',
@@ -1873,6 +2051,48 @@ export const en = {
   'web.path.empty': 'No sub-folder here.',
   'web.path.empty.file': 'No folder or YAML file here.',
   'web.path.truncated': 'Only the first entries are shown: type the path for the rest.',
+  'web.login.sso': 'Sign in with {label}',
+  'web.login.or': 'or with the API key',
+  'web.settings.sso.title': 'Single sign-on (OIDC)',
+  'web.settings.sso.hint':
+    'Sign in with your identity provider (Pocket ID, Authelia, Authentik, Tinyauth…) instead of typing the API key. The key keeps working everywhere, and only the identity you link here can open a session.',
+  'web.settings.sso.env':
+    'These settings come from the KINOSHELF_OIDC_* variables: change the variables to edit them.',
+  'web.settings.sso.enabled': 'Enable single sign-on',
+  'web.settings.sso.provider': 'your provider',
+  'web.settings.sso.issuer': 'Issuer URL',
+  'web.settings.sso.issuer.hint':
+    'The provider’s address, as in its discovery document. Changing it unlinks your account.',
+  'web.settings.sso.client': 'Client ID',
+  'web.settings.sso.secret': 'Client secret',
+  'web.settings.sso.secret.set': 'A secret is saved. Leave empty to keep it.',
+  'web.settings.sso.secret.required': 'A new provider needs its client secret.',
+  'web.settings.sso.scopes': 'Scopes',
+  'web.settings.sso.scopes.hint':
+    'Separated by spaces. Empty: openid profile email. “openid” is always added.',
+  'web.settings.sso.claim': 'Claim naming you',
+  'web.settings.sso.claim.hint':
+    'What identifies you at the provider, and what the link below is made of. Empty: preferred_username. Changing it unlinks your account.',
+  'web.settings.sso.label': 'Button label',
+  'web.settings.sso.label.hint':
+    'The button reads “Sign in with …” followed by this text. Empty: the provider’s host name.',
+  'web.settings.sso.redirect': 'Redirect URI',
+  'web.settings.sso.redirect.hint':
+    'Register exactly this address at the provider. Behind a proxy, set KINOSHELF_PUBLIC_URL if it is not the one you use.',
+  'web.settings.sso.test': 'Test the configuration',
+  'web.settings.sso.testing': 'Testing…',
+  'web.settings.sso.test.ok': 'The provider answers ({issuer}).',
+  'web.settings.sso.unsaved': 'Save the changes first: the test and the link use what is saved.',
+  'web.settings.sso.link.title': 'Your account',
+  'web.settings.sso.link.none': 'Not linked yet. Link it to sign in with {label}.',
+  'web.settings.sso.link': 'Link my {label} account',
+  'web.settings.sso.link.done': 'Linked to {value} since {date}.',
+  'web.settings.sso.linked': 'Your account is linked.',
+  'web.settings.sso.unlink': 'Unlink',
+  'web.settings.sso.unlink.warning':
+    'Unlink {value}? You will sign in with the API key until you link an account again.',
+  'web.settings.sso.unlink.confirm': 'Yes, unlink',
+  'web.settings.sso.unlink.cancel': 'Cancel',
   'web.settings.access.title': 'API key',
   'web.settings.access.env':
     'The key comes from KINOSHELF_API_KEY: change the variable to replace it.',

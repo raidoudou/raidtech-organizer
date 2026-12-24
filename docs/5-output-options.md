@@ -12,6 +12,8 @@ see [Custom masks](#custom-masks).
 | `metadata` | `none`    | No metadata file: the player fetches its own                                                               |
 |            | `nfo`     | Kodi-format NFO and artwork: `poster.jpg`, `fanart.jpg`, `clearlogo.png`, seasons' and episodes' (default) |
 
+- Switching a library from `nfo` to `none` stops the writing and leaves what was written: the Maintenance
+  tab can set those NFO and images aside (see [Maintenance](3-system.md#maintenance)).
 - With `no-id`, two works sharing both title and year are ambiguous for the player. With `nfo`, the
   NFO already says which work it is (`<uniqueid type="tmdb">`), so the id in the name is optional.
 - `nfo` also writes each episode's thumbnail, `<file>-thumb.jpg` beside the video (TMDB's still), one
@@ -86,8 +88,9 @@ written as nothing, with the space or separator before it. A group in square bra
 when everything in it has a value, with the space before it: `{title} ({year}) [imdbid-{imdb}] [{hdr}]` gives
 `Dune (2021) [imdbid-tt1160419] [HDR10]`, and `Dune (2021)` when nothing else is known. Text outside the
 brackets always stays, so put a label in the group with its value: `[HDR: {hdr}]`. `{title}`, `{year}`,
-`{tmdb}`, `{season}` and `{episode}` are required: a work TMDB gives no year cannot be named by a mask
-that uses `{year}` and waits for you in Arrivals. Write `\{`, `\}`, `\[` and `\]` for a literal brace or
+`{tmdb}`, `{season}` and `{episode}` are required. A work TMDB gives no year (a film not released yet) takes
+the year of its file name, and a title TMDB leaves empty becomes its original title; a work with no year
+anywhere cannot be named by a mask that uses `{year}` and waits for you in Arrivals. Write `\{`, `\}`, `\[` and `\]` for a literal brace or
 bracket, and in YAML put a mask that has a backslash between single quotes.
 
 **A custom name is kept as written.** Kinoshelf adds nothing to it, not even the quality label it adds to
@@ -137,17 +140,20 @@ welcome; `imdbRatings` in `config.yaml`) adds IMDb's beside it (`<rating name="i
 count), TMDB's staying the default one. It is **off by default, and nothing is downloaded while it is**:
 ticked, Kinoshelf fetches IMDb's public ratings file, which IMDb offers for personal, non-commercial
 use, at most once a day, and keeps it in its own database (never shipped in the image or the binary).
-The download shows in the activity panel; a work the file does not know gets no IMDb rating.
+The download shows in the activity panel; a work the file does not know gets no IMDb rating. A download
+that fails or is cut (or a file far larger than IMDb's) keeps yesterday's ratings, and is tried again later.
 
 An NFO that already exists is never rewritten by a refresh, so only the ones written from then on carry
-the rating. To add it to the others:
+the rating. To write them again from TMDB (the rating, tags and age rating included), see [Write the NFO
+again](3-system.md#write-the-nfo-again). To add only the rating to the others:
 
 - **from the page of a movie or a show**, **Add the IMDb rating to the NFO**;
 - **for every library**, the **Add IMDb ratings to the NFO** card of the [Maintenance](3-system.md#maintenance) tab.
 
 The rating is inserted in the file as it is, with no request to TMDB, and **only if Kinoshelf wrote the
 NFO and nobody edited it since**: one from another tool, or changed by hand, is left alone and counted.
-The old file is set aside in `<config>/replaced/` and the batch can be undone from the History.
+The old file is set aside in `<config>/replaced/` and the batch can be undone from the History. Like the
+task over every library, it waits while a scan, a transfer, a tidy-up or an undo runs.
 
 A `.nfo` already beside a video (another tool's, edited by hand) is never deleted nor overwritten: when
 Kinoshelf writes its own, the other one stays where it is, and `kinoshelf tidy` reports it. Subtitles

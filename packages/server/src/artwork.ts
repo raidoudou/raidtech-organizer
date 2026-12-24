@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
-import { open, readFile, stat } from 'node:fs/promises';
+import { access, open, readFile, stat } from 'node:fs/promises';
 import { basename, dirname, extname, join, parse, resolve } from 'node:path';
 import {
   buildProfile,
@@ -20,7 +19,12 @@ import {
   type WorkImages,
 } from '@kinoshelf/core';
 import { ApiError } from './api-error.js';
-import { dimensionsOf, fetchCustomImage, type ImageFormat } from './custom-image.js';
+import {
+  dimensionsOf,
+  fetchCustomImage,
+  MAX_CUSTOM_IMAGE_BYTES,
+  type ImageFormat,
+} from './custom-image.js';
 import type { LibraryItem, LibraryItemStore, LibrarySnapshot } from './library-items.js';
 import { isInside } from './notify/paths.js';
 
@@ -143,11 +147,13 @@ const formatOfName = (name: string): ImageFormat =>
 
 const formatOfPath = (path: string): ImageFormat => formatOfName(path);
 
-/** Sniffs the first bytes: what the file says it is, whatever its name. */
+const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+
+/** Sniffs the first bytes (the whole PNG signature, a JPEG's marker): what the file says it is, whatever its name. */
 export const sniff = (bytes: Uint8Array): ImageFormat | undefined =>
-  bytes[0] === 0x89 && bytes[1] === 0x50
+  PNG_SIGNATURE.every((byte, index) => bytes[index] === byte)
     ? 'png'
-    : bytes[0] === 0xff && bytes[1] === 0xd8
+    : bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff
       ? 'jpeg'
       : undefined;
 
@@ -177,7 +183,7 @@ export class Artwork {
    * when it may not (`find` throws `image.not-editable`). The list's `poster`/`fanart`/`logo` say
    * nothing planned is missing, which a work with no logo to write also is: not what a page needs.
    */
-  presence(find: () => ImageTarget): Record<WorkImageKind, boolean> | null {
+  async presence(find: () => ImageTarget): Promise<Record<WorkImageKind, boolean> | null> {
     let target: ImageTarget;
     try {
       target = find();
@@ -187,11 +193,24 @@ export class Artwork {
       }
       throw error;
     }
-    const there = (type: WorkImageKind): boolean => {
+    // Asynchronous on purpose: on a share that sleeps a `stat` can last seconds, and a synchronous
+    // one held the whole server (every other request) for as long.
+    const there = async (type: WorkImageKind): Promise<boolean> => {
       const name = this.fileName(target, type);
-      return name !== null && existsSync(join(target.folder, name));
+      return (
+        name !== null &&
+        (await access(join(target.folder, name)).then(
+          () => true,
+          () => false,
+        ))
+      );
     };
-    return { poster: there('poster'), fanart: there('fanart'), logo: there('logo') };
+    const [poster, fanart, logo] = await Promise.all([
+      there('poster'),
+      there('fanart'),
+      there('logo'),
+    ]);
+    return { poster, fanart, logo };
   }
 
   show(library: LibraryConfig, tmdbId: number): ImageTarget {
@@ -335,6 +354,11 @@ export class Artwork {
     // Every version's copy is the same picture: the first one there stands for them.
     let bytes: Buffer | undefined;
     for (const path of this.destinations(target, type)) {
+      // An image is a few megabytes: a file far above is not one, and is not loaded whole.
+      const info = await stat(path).catch(() => undefined);
+      if (info && info.size > MAX_CUSTOM_IMAGE_BYTES) {
+        throw new ApiError(422, 'image.url-too-large', { max: MAX_CUSTOM_IMAGE_BYTES });
+      }
       bytes = await readFile(path).catch(() => undefined);
       if (bytes) {
         break;
@@ -494,7 +518,7 @@ export class Artwork {
         source,
         backupDir: this.deps.backupDir,
       });
-      this.deps.snapshot.written(destination);
+      await this.deps.snapshot.written(destination);
     }
     this.deps.touched(target.library.id);
     this.deps.changed?.({ path: target.folder, kind: target.kind });

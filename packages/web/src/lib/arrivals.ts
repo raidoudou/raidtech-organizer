@@ -2,6 +2,7 @@ import type { MessageKey } from '@kinoshelf/i18n';
 import { ApiError } from './api.js';
 import type { LibraryApi } from './libraries.js';
 import { baseName } from './paths.js';
+import type { MatchPhase } from './validations.svelte.js';
 
 /** What a candidate looks like, in an arrival and in `GET /api/search`. */
 export interface Candidate {
@@ -57,8 +58,14 @@ export interface Arrival {
   /** The arrival folder it came from; `null` for a path sent by hand or a file of a library. */
   readonly sourceId: string | null;
   readonly destination: { readonly libraryId: string | null };
-  /** The libraries it could go to: its kind's, or all of them when the kind is unknown. */
-  readonly destinationOptions: readonly { readonly id: string; readonly name: string }[];
+  /** The typed libraries it could go to; `fittingLibraries` narrows them to a kind. */
+  readonly destinationOptions: readonly {
+    readonly id: string;
+    readonly name: string;
+    readonly type: 'movie' | 'series';
+    /** An arrival folder's anime library: it takes movies and shows, whatever its type. */
+    readonly anime: boolean;
+  }[];
   readonly reason: string | null;
   readonly candidates: readonly Candidate[];
   readonly conflicts: readonly ConflictBody[];
@@ -91,6 +98,10 @@ export interface Duplicate {
   readonly size: number | null;
   /** `asked`: processed anyway, to validate. `confirmed`: validated, it goes out. */
   readonly forced: 'asked' | 'confirmed' | null;
+  /** Its transfer takes the place of that file, by the library's criteria. */
+  readonly replaces: boolean;
+  /** `false`, with `replaces`: that video is deleted for good. */
+  readonly replacedIsKept: boolean;
 }
 
 /** Where the library page of a file the library holds is: a movie's list, a series on its episode. */
@@ -129,6 +140,14 @@ export interface Preview {
 
 export type QueueStatus =
   'ready' | 'to-validate' | 'nothing-found' | 'conflict' | 'failed' | 'present';
+
+/** The libraries that take this kind of work: those of its type, and the anime ones. */
+export function fittingLibraries(
+  options: Arrival['destinationOptions'],
+  kind: 'movie' | 'series' | null,
+): Arrival['destinationOptions'] {
+  return options.filter(({ type, anime }) => kind === null || type === kind || anime);
+}
 
 type LibraryChoice = Pick<Arrival, 'sourceId' | 'destination' | 'destinationOptions'>;
 
@@ -377,6 +396,7 @@ export type ValidateOutcome =
 /** What `GET /api/entries/{id}/match` says: where the validation is, or how it ended. */
 interface MatchState {
   readonly status: 'running' | 'done' | 'failed';
+  readonly phase?: MatchPhase;
   readonly done?: number;
   readonly total?: number;
   readonly followers?: readonly string[];
@@ -393,8 +413,8 @@ export interface Watch {
   readonly get: Get;
   /** Calls the listener whenever the server announces progress; returns how to stop listening. */
   readonly changes: (listener: () => void) => () => void;
-  /** Called with the files whose metadata is loaded, out of those the choice covers. */
-  readonly onprogress?: (done: number, total: number) => void;
+  /** Called with the files done in the phase the server is in, out of those the choice covers. */
+  readonly onprogress?: (done: number, total: number, phase: MatchPhase) => void;
 }
 
 /**
@@ -418,7 +438,7 @@ async function untilEnded(id: string, watch: Watch): Promise<MatchState> {
       if (state.status !== 'running') {
         return state;
       }
-      watch.onprogress?.(state.done ?? 0, state.total ?? 0);
+      watch.onprogress?.(state.done ?? 0, state.total ?? 0, state.phase ?? 'metadata');
       if (!hasMoved()) {
         await new Promise<void>((resolve) => {
           wake = resolve;
@@ -485,12 +505,23 @@ export async function startPlanned(
 
 /**
  * Reads each library organized in place again, so the waiting files are compared with what they
- * hold now: the server does the comparing when a scan ends. A library already being scanned answers
+ * hold now: the server does the comparing when a scan ends. With `source`, the id of an arrival
+ * folder, only the libraries it sends to are read. A library already being scanned answers
  * 409, and that scan is the one wanted. Returns how many libraries are being read (none: nothing
  * to detect, the page says so).
  */
-export async function detectPresent(api: Pick<LibraryApi, 'list' | 'scan'>): Promise<number> {
-  const typed = (await api.list()).filter(({ type }) => type);
+export async function detectPresent(
+  api: Pick<LibraryApi, 'list' | 'scan'>,
+  source?: string,
+): Promise<number> {
+  const libraries = await api.list();
+  const wanted =
+    source === undefined
+      ? undefined
+      : new Set(Object.values(libraries.find(({ id }) => id === source)?.into ?? {}));
+  const typed = libraries.filter(
+    ({ id, type }) => type && (wanted === undefined || wanted.has(id)),
+  );
   for (const { id } of typed) {
     await api.scan(id).catch((error: unknown) => {
       if (!(error instanceof ApiError && error.status === 409)) {

@@ -7,6 +7,7 @@ export type * from './types/profile.js';
 export type * from './types/operation.js';
 export type * from './types/plan.js';
 export type * from './types/journal.js';
+export { BATCH_TYPES } from './types/journal.js';
 export type * from './types/errors.js';
 export { ERROR_CODES, type ErrorCode } from './error-codes.js';
 export { errnoCode, KinoshelfError, throwIfCancelled } from './errors.js';
@@ -46,6 +47,7 @@ export { GuessitParser, type GuessitParserOptions } from './parsing/guessit-pars
 export { DEFAULT_THRESHOLD, type MatchingConfig, type ScoreWeights } from './matching/config.js';
 export { Matcher } from './matching/matcher.js';
 export { ANIMATION_GENRE_ID, isAnime, type AnimeTraits } from './matching/anime.js';
+export type { EpisodeAcceptance } from './matching/score.js';
 export { titleSimilarity } from './matching/title-similarity.js';
 export {
   companionKindOf,
@@ -73,6 +75,16 @@ export {
   type Sidecar,
 } from './planning/sidecars.js';
 export { pictureSize, versionLabel, versionLabels } from './planning/version.js';
+export { DOOMED_SUFFIX, REPLACED_DIRECTORY, type Replacement } from './types/plan.js';
+export {
+  compareForReplacement,
+  HDR_RANKING,
+  PREFERABLE_CODECS,
+  type PreferableCodec,
+  type ReplaceCriterion,
+  type ReplaceTraits,
+  type ReplaceVerdict,
+} from './planning/replacement.js';
 export { executePlan, type ExecuteOptions } from './execution/executor.js';
 export { madeByUs } from './execution/prune.js';
 export { fetchImage, type ImageFetcher } from './execution/download.js';
@@ -101,6 +113,7 @@ export {
 export {
   analyze,
   classifyItem,
+  mapLimited,
   type Analysis,
   type AnalysisEntry,
   type AnalyzeOptions,
@@ -112,6 +125,9 @@ export {
   DATABASE_FILE,
   editConfig,
   ensureConfigDirectory,
+  PRIVATE_DIRECTORY,
+  PRIVATE_FILE,
+  restrictAccess,
   loadConfig,
   type Config,
   type ConfigEdit,
@@ -119,7 +135,7 @@ export {
   type NotifyConfig,
   type WatchConfig,
 } from './config/config.js';
-export { openConfigDatabase } from './config/database.js';
+export { openConfigDatabase, openConfigDatabaseReadOnly } from './config/database.js';
 export {
   destinationRoots,
   libraryId,
@@ -146,6 +162,13 @@ export {
   type TidyForeignOptions,
   type TidyForeignResult,
 } from './maintenance/tidy-foreign.js';
+export {
+  tidyMetadataFiles,
+  type MetadataSkipReason,
+  type TidiedMetadataFile,
+  type TidyMetadataOptions,
+  type TidyMetadataResult,
+} from './maintenance/tidy-metadata.js';
 export {
   tidySubtitles,
   type SubtitleSkipReason,
@@ -185,3 +208,4 @@ export {
   type NfoOptions,
 } from './nfo/nfo.js';
 export { Database, Statement, type RunResult, type Transaction } from './sqlite/database.js';
+export { BodyTooLargeError, readBounded } from './bounded-body.js';

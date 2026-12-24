@@ -133,8 +133,10 @@
         class="btn"
         onclick={() => {
           rows = rows.filter((_, i) => i !== index);
-        }}>{t('web.settings.remove')}</button
+        }}
       >
+        {t('web.settings.remove')}
+      </button>
     </fieldset>
   {/each}
 
@@ -143,8 +145,10 @@
     class="btn add"
     onclick={() => {
       rows = [...rows, { url: '', format: 'generic', on: ['transferred', 'failed'] }];
-    }}>{t('web.settings.webhooks.add')}</button
+    }}
   >
+    {t('web.settings.webhooks.add')}
+  </button>
 
   {#snippet actions()}
     <button type="button" class="btn" disabled={testing} onclick={() => void test()}>

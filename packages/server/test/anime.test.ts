@@ -102,13 +102,17 @@ describe('anime arrivals', () => {
     );
   });
 
-  it('offers the anime library for both kinds of work', async () => {
+  it('says which library takes both kinds of work', async () => {
     const { h, downloads } = await setup(INTO);
     await put(join(downloads, 'Toy.Story.1995.1080p.mkv'));
     await scan(h);
 
     const [toy] = await arrivals(h);
-    expect(toy?.destinationOptions.map((option) => option.id)).toEqual(['films', 'animes']);
+    expect(toy?.destinationOptions).toMatchObject([
+      { id: 'films', anime: false },
+      { id: 'series', anime: false },
+      { id: 'animes', anime: true },
+    ]);
   });
 
   it('sends a work chosen by hand to the anime library when it is one', async () => {

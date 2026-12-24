@@ -39,6 +39,7 @@ describe('catalogs', () => {
     // Technical tokens aside, a French message identical to the English one is a missed one.
     // Words spelled the same in both languages are listed here, so a real omission still shows.
     const SAME_IN_BOTH: readonly string[] = [
+      'web.settings.sso.scopes',
       'entry.score',
       'web.library.scan.running',
       'web.collection.filter.label',
@@ -94,6 +95,12 @@ describe('catalogs', () => {
       'web.collections.source.tmdb',
       'web.collections.source.tmdb.short',
       'web.collections.image.tab.tmdb',
+      'web.history.filter.type',
+      'web.history.content.nfo',
+      'web.history.content.images',
+      'web.libraries.replace.prefer.av1',
+      'web.libraries.replace.prefer.hevc',
+      'web.libraries.replace.prefer.h264',
     ];
     const identical = (Object.keys(en) as (keyof typeof en)[]).filter(
       (key) => fr[key] === en[key] && !key.startsWith('entry.') && !SAME_IN_BOTH.includes(key),

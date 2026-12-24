@@ -10,6 +10,17 @@ export interface HttpRequest {
   readonly headers: Readonly<Record<string, string>>;
   /** Text, or the bytes of an image. */
   readonly body?: string | Uint8Array;
+  /**
+   * An image upload: a longer wait, and no new attempt after a timeout. The server may still be
+   * writing the file of the call that was cut (Jellyfin keeps it open), and a second call then
+   * meets that lock and fails with a 500.
+   */
+  readonly upload?: boolean;
+  /**
+   * A message to a webhook: no new attempt after a timeout. The service may have shown it and only
+   * been slow to answer (Gotify under load), and a second call is a duplicate on the phone.
+   */
+  readonly once?: boolean;
 }
 
 const JSON_HEADERS = { 'content-type': 'application/json' } as const;
@@ -43,6 +54,7 @@ export function buildRequest(
     url,
     headers: { ...headers, ...target.headers },
     body: typeof body === 'string' ? body : JSON.stringify(body),
+    once: true,
   });
 
   switch (target.format ?? 'generic') {

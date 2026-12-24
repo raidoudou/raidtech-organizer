@@ -3,7 +3,8 @@
   import type { Action } from 'svelte/action';
   import { isLocale } from '@kinoshelf/i18n';
   import { activity } from '../lib/activity.svelte.js';
-  import { refetchOn } from '../lib/events.svelte.js';
+  import { affectsArrivals } from '../lib/event-scope.js';
+  import { onTopics, refetchOn } from '../lib/events.svelte.js';
   import { locale, t } from '../lib/i18n.svelte.js';
   import { router } from '../lib/router.svelte.js';
   import { ROUTES } from '../lib/routes.js';
@@ -19,11 +20,21 @@
   let { children }: { children: Snippet } = $props();
 
   // It feeds the nav and the root page, so it is fetched once, here.
-  refetchOn(['settings', 'ready'], () => void shell.loadOnboarding());
-  refetchOn(['arrivals', 'jobs', 'settings', 'ready'], () => void shell.loadArrivals());
-  refetchOn(['health', 'ready'], () => void shell.loadHealth());
-  // The panel shows what runs wherever the person is, so it reads at every event that moves a task.
-  refetchOn(['progress', 'jobs', 'history', 'ready'], () => void activity.load());
+  refetchOn(['settings', 'ready'], () => shell.loadOnboarding());
+  // The counter is the whole of Arrivals: a scan of a library organized in place is none of its business.
+  refetchOn(
+    ['arrivals', 'jobs', 'settings', 'ready'],
+    () => shell.loadArrivals(),
+    150,
+    (_topic, data) => affectsArrivals(data),
+  );
+  refetchOn(['health', 'ready'], () => shell.loadHealth());
+  // The panel shows what runs wherever the person is. The server sends the list (after `ready`
+  // too): no request.
+  // eslint-disable-next-line no-restricted-syntax -- no request: the event carries the state
+  const stopActivity = onTopics(['activity'], (data) => {
+    activity.receive(data);
+  });
 
   // Until the welcome page is left only what it needs is shown; unknown, everything is.
   const routes = $derived(
@@ -31,6 +42,7 @@
   );
 
   onDestroy(() => {
+    stopActivity();
     activity.clear();
   });
 
@@ -127,18 +139,18 @@
         aria-current={router.route?.id === route.id ? 'page' : undefined}
       >
         {t(route.label)}
-        {#if route.id === 'libraries' && (shell.arrivals ?? 0) > 0}<span class="chip chip-warn"
-            >{shell.arrivals}</span
-          >{/if}
+        {#if route.id === 'libraries' && (shell.arrivals ?? 0) > 0}<span class="chip chip-warn">
+            {shell.arrivals}
+          </span>{/if}
         {#if route.id === 'system' && (shell.healthErrors ?? 0) > 0}<Tip
             text={t('web.nav.systemErrors', { count: shell.healthErrors ?? 0 })}
           >
             {#snippet children(describedby)}
-              <span class="chip chip-danger" aria-describedby={describedby}
-                >{shell.healthErrors}<span class="sr-only"
-                  >{t('web.nav.systemErrors', { count: shell.healthErrors ?? 0 })}</span
-                ></span
-              >
+              <span class="chip chip-danger" aria-describedby={describedby}>
+                {shell.healthErrors}<span class="sr-only">
+                  {t('web.nav.systemErrors', { count: shell.healthErrors ?? 0 })}
+                </span>
+              </span>
             {/snippet}
           </Tip>{/if}
       </Link>

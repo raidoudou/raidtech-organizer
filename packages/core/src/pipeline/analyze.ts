@@ -1,6 +1,6 @@
 import { throwIfCancelled } from '../errors.js';
 import { Matcher } from '../matching/matcher.js';
-import { candidateKey } from '../matching/score.js';
+import { candidateKey, type EpisodeAcceptance } from '../matching/score.js';
 import type { MatchingConfig } from '../matching/config.js';
 import { createPlan, type PlanInput, type PlannerOptions } from '../planning/planner.js';
 import type { CollectionOverride } from '../collections.js';
@@ -76,6 +76,11 @@ export interface AnalyzeOptions {
    * scan. A unit whose every file was validated for one work skips the search; `forced` still wins.
    */
   readonly remembered?: (path: string) => Candidate | undefined;
+  /**
+   * The episodes the owner accepted although the provider does not list them: they count as
+   * existing, so the file is matched on its title and year like any other.
+   */
+  readonly acceptedEpisodes?: EpisodeAcceptance;
   readonly sidecarExtensions?: readonly string[];
   /**
    * What the owner decided about the collection of a matched movie, if anything. Read when the
@@ -108,7 +113,7 @@ const PARSE_SLICE_MS = 20;
 const yieldToEventLoop = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
 
 /** Runs `task` over `items` with bounded concurrency, keeping the results in order. */
-async function mapLimited<T, R>(
+export async function mapLimited<T, R>(
   items: readonly T[],
   limit: number,
   task: (item: T, index: number) => Promise<R>,
@@ -116,11 +121,19 @@ async function mapLimited<T, R>(
 ): Promise<R[]> {
   const results = new Array<R>(items.length);
   let next = 0;
+  // A task answered from a cache settles through promises alone, and a chain of those never lets
+  // the loop reach its timers or its sockets: the server held every request for seconds on a
+  // library whose answers were all cached. The workers share one slice, as the parser does.
+  let sliceStart = performance.now();
   const worker = async (): Promise<void> => {
     while (next < items.length) {
       throwIfCancelled(signal);
       const index = next++;
       results[index] = await task(items[index] as T, index);
+      if (performance.now() - sliceStart > PARSE_SLICE_MS) {
+        await yieldToEventLoop();
+        sliceStart = performance.now();
+      }
     }
   };
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
@@ -230,7 +243,7 @@ export async function analyze(
   files: readonly DiscoveredFile[],
   options: AnalyzeOptions,
 ): Promise<Analysis> {
-  const matcher = new Matcher(options.provider, options.matching);
+  const matcher = new Matcher(options.provider, options.matching, options.acceptedEpisodes);
   let done = 0;
 
   // Same language as matching: the provider's own default when none is given.

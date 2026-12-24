@@ -13,6 +13,7 @@
     COLLECTION_VIEW_FILTERS,
     canAdopt,
     canSend,
+    canExist,
     isDue,
     isWaiting,
     collectionImageUrl,
@@ -55,7 +56,12 @@
   let choosing = $state<CollectionImageType | undefined>(undefined);
   // Below this width the panel sits under the list (the layout's own media query, below).
   const narrow = new MediaQuery('max-width: 960px');
-  let renaming = $state(false);
+  /**
+   * The collection being renamed, kept as it was when the dialog opened: the rename runs in the
+   * background and the list reloads meanwhile, under the new key, so `selected` is gone before it
+   * ends. The dialog must outlive that to tell the page where the collection went.
+   */
+  let renaming = $state<CollectionCard>();
   let chooseButton = $state<HTMLElement | undefined>(undefined);
 
   const cards = $derived(list.value?.collections ?? []);
@@ -143,11 +149,7 @@
     }
   }
 
-  refetchOn(['progress'], () => {
-    if (task?.status === 'running') {
-      void readTask();
-    }
-  });
+  refetchOn(['progress'], () => (task?.status === 'running' ? readTask() : undefined));
   // Resumes a send started from another tab or before a reload.
   void readTask();
 
@@ -220,11 +222,11 @@
           <span class="dot" class:warn={last?.ok === false} aria-hidden="true"></span>
           <span>{t(`web.health.media.${kind}`)}</span>
           {#if last}
-            <span class="muted"
-              >· {last.ok
+            <span class="muted">
+              · {last.ok
                 ? t('web.health.media.ok')
-                : t('web.health.media.failed', { count: last.failed ?? 1 })}</span
-            >
+                : t('web.health.media.failed', { count: last.failed ?? 1 })}
+            </span>
           {/if}
         </p>
       {/each}
@@ -238,7 +240,12 @@
       </button>
     {/if}
     {#if toSendCount > 0}
-      <button type="button" class="btn btn-primary" disabled={sending} onclick={() => void start()}>
+      <button
+        type="button"
+        class="btn btn-primary"
+        disabled={sending}
+        onclick={() => void start(cards.filter(isDue).map((card) => card.key))}
+      >
         {sending
           ? t('web.collections.send.running', {
               done: task?.done ?? 0,
@@ -280,9 +287,9 @@
           }}
         >
           {t(`web.collections.filter.${option}`)}
-          <span class="count" class:todo={option === 'pending' && counts[option] > 0}
-            >{counts[option]}</span
-          >
+          <span class="count" class:todo={option === 'pending' && counts[option] > 0}>
+            {counts[option]}
+          </span>
         </button>
       {/each}
     </div>
@@ -315,11 +322,11 @@
                 </span>
                 <span class="name">{card.name}</span>
                 <span class="meta">
-                  <span class="chip chip-{pill.kind}"
-                    >{pill.custom
+                  <span class="chip chip-{pill.kind}">
+                    {pill.custom
                       ? t('web.collections.custom.count', { count: card.held })
-                      : pill.text}</span
-                  >
+                      : pill.text}
+                  </span>
                   <span class="status status-{card.status}">{statusText(card)}</span>
                 </span>
               </button>
@@ -358,9 +365,9 @@
                       src={imageSrc(selected, 'fanart')}
                       alt=""
                     />{/if}
-                  {#if isPreview(selected, 'fanart')}<span class="preview-tag"
-                      >{t('web.images.preview')}</span
-                    >{/if}
+                  {#if isPreview(selected, 'fanart')}<span class="preview-tag">
+                      {t('web.images.preview')}
+                    </span>{/if}
                   <span class="pill" aria-hidden="true">{t('web.images.change-fanart')}</span>
                 </button>
                 <button
@@ -380,9 +387,9 @@
                       src={imageSrc(selected, 'poster')}
                       alt=""
                     />{/if}
-                  {#if isPreview(selected, 'poster')}<span class="preview-tag"
-                      >{t('web.images.preview')}</span
-                    >{/if}
+                  {#if isPreview(selected, 'poster')}<span class="preview-tag">
+                      {t('web.images.preview')}
+                    </span>{/if}
                   <span class="veil" aria-hidden="true">{t('web.images.change-poster')}</span>
                 </button>
               </div>
@@ -397,11 +404,11 @@
                         held: selected.held,
                         total: selected.total ?? selected.held,
                       })}
-                  <span class="chip chip-{pill.kind}"
-                    >{pill.custom
+                  <span class="chip chip-{pill.kind}">
+                    {pill.custom
                       ? t('web.collections.custom.count', { count: selected.held })
-                      : pill.text}</span
-                  >
+                      : pill.text}
+                  </span>
                 </p>
               </header>
 
@@ -413,11 +420,13 @@
                     class="link show"
                     onclick={() => {
                       viewFilms(selected);
-                    }}>{t('web.collections.films.show')}</button
+                    }}
                   >
+                    {t('web.collections.films.show')}
+                  </button>
                 </div>
                 <ul class="films">
-                  {#each selected.films as film (film.tmdbId ?? film.title)}
+                  {#each selected.films as film, index (`${film.tmdbId ?? film.title}-${index}`)}
                     <li class:absent={!film.present}>
                       {#if film.present}
                         <span class="tick" aria-hidden="true">✓</span>
@@ -452,13 +461,13 @@
                         }}
                       >
                         {#if src}<img class:preview={isPreview(selected, type)} {src} alt="" />{/if}
-                        <span class="veil" aria-hidden="true"
-                          >{t(
+                        <span class="veil" aria-hidden="true">
+                          {t(
                             type === 'poster'
                               ? 'web.images.change-poster'
                               : 'web.images.change-fanart',
-                          )}</span
-                        >
+                          )}
+                        </span>
                       </button>
                       <span class="what">
                         <strong>{t(`web.collections.type.${type}`)}</strong>
@@ -470,8 +479,9 @@
                             type="button"
                             class="btn"
                             onclick={() => void drop(selected, type)}
-                            >{t('web.collections.image.drop')}</button
                           >
+                            {t('web.collections.image.drop')}
+                          </button>
                         {/if}
                       </span>
                     </li>
@@ -501,8 +511,10 @@
                                 ? 'danger'
                                 : status.state === 'pending' || status.state === 'missing'
                                   ? 'warn'
-                                  : 'neutral'}">{t(`web.collections.state.${status.state}`)}</span
+                                  : 'neutral'}"
                           >
+                            {t(`web.collections.state.${status.state}`)}
+                          </span>
                         </div>
                         <p class="muted">
                           {t(`web.collections.explain.${status.state}`, {
@@ -516,6 +528,9 @@
                       </li>
                     {/each}
                   </ul>
+                  {#if !canExist(selected)}
+                    <p class="muted">{t('web.collections.lone')}</p>
+                  {/if}
                   <button
                     type="button"
                     class="btn btn-primary"
@@ -537,9 +552,11 @@
                     aria-haspopup="dialog"
                     onclick={(event) => {
                       chooseButton = event.currentTarget;
-                      renaming = true;
-                    }}>{t('web.collections.rename')}</button
+                      renaming = selected;
+                    }}
                   >
+                    {t('web.collections.rename')}
+                  </button>
                 </section>
               {/if}
             </article>
@@ -571,12 +588,12 @@
   />
 {/if}
 
-{#if renaming && selected}
+{#if renaming}
   <CollectionRenameDialog
     libraryId={library.id}
-    collection={selected}
+    collection={renaming}
     onclose={() => {
-      renaming = false;
+      renaming = undefined;
       chooseButton?.focus();
     }}
     ondone={(next: string, message: string) => {

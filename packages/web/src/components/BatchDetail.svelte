@@ -3,7 +3,7 @@
   import { describeError } from '@kinoshelf/i18n';
   import { api } from '../lib/api.js';
   import { messageOf } from '../lib/errors.js';
-  import { onTopics, refetchOn } from '../lib/events.svelte.js';
+  import { onTopicsGated, refetchOn } from '../lib/events.svelte.js';
   import { locale, t } from '../lib/i18n.svelte.js';
   import {
     STATUS_CHIP,
@@ -53,7 +53,7 @@
   );
 
   // The parent keys this component on the batch, so `id` does not change during its life.
-  refetchOn(['history', 'ready'], () => void load());
+  refetchOn(['history', 'ready'], () => load());
 
   // True from the click (or from a task found running) until its end has been shown: only a task
   // seen running is news when it ends, one already over when the page opens is not.
@@ -87,11 +87,9 @@
 
   // Only while an undo is going on (here, or started from another tab and found on arrival), so
   // the scans' events do not make every open batch ask.
-  const stopProgress = onTopics(['progress', 'ready'], () => {
-    if (starting || watching) {
-      void loadUndo();
-    }
-  });
+  const stopProgress = onTopicsGated(['progress', 'ready'], () =>
+    starting || watching ? loadUndo() : undefined,
+  );
   onDestroy(stopProgress);
   void loadUndo();
 
@@ -241,8 +239,9 @@
           <p class="muted">{t('web.history.origin.cli')}</p>
         {/if}
       </div>
-      <span class="chip {STATUS_CHIP[batch.status]}">{t(`web.history.status.${batch.status}`)}</span
-      >
+      <span class="chip {STATUS_CHIP[batch.status]}">
+        {t(`web.history.status.${batch.status}`)}
+      </span>
     </header>
 
     {#if batch.error}
@@ -307,9 +306,9 @@
           {#if percent === undefined}
             <progress aria-label={t('web.history.undo.progress.label')}></progress>
           {:else}
-            <progress max="100" value={percent} aria-label={t('web.history.undo.progress.label')}
-              >{percent}%</progress
-            >
+            <progress max="100" value={percent} aria-label={t('web.history.undo.progress.label')}>
+              {percent}%
+            </progress>
           {/if}
           <p class="muted">
             {#if running.total > 0 && running.done >= running.total}

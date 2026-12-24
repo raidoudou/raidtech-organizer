@@ -1,8 +1,10 @@
-import { readFile, readdir } from 'node:fs/promises';
+import { readFile, readdir, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { CollectionInfo, MetadataProvider } from '@kinoshelf/core';
 import { afterEach, describe, expect, it } from 'vitest';
-import { syncState } from '../src/collection-images.js';
+import { Database } from '@kinoshelf/core';
+import { CollectionImageStore, syncState } from '../src/collection-images.js';
+import { migrated } from '../src/database.js';
 import { PlexClient, parseChildren, parseCollections } from '../src/notify/plex.js';
 import { JellyfinClient, parseItems } from '../src/notify/jellyfin.js';
 import { pickCollection } from '../src/notify/collection-images.js';
@@ -17,6 +19,8 @@ afterEach(async () => {
 const JPEG = Uint8Array.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]);
 const COLLECTION = { provider: 'tmdb', id: 726871 };
 const DUNE = { provider: 'tmdb', id: 438631 };
+/** The second film of the test's saga: a collection is made only from two. */
+const ALIEN = { provider: 'tmdb', id: 348 };
 const KEY = 'tmdb:726871';
 
 describe('syncState', () => {
@@ -49,6 +53,42 @@ describe('syncState', () => {
       at,
       message: 'HTTP 400',
     });
+  });
+});
+
+describe('the files of the chosen images', () => {
+  const PNG = { bytes: JPEG, format: 'jpeg' } as const;
+  const SOURCE = { type: 'url', url: null, language: null, label: null } as const;
+  async function store() {
+    const dir = join(await makeDir(), 'collection-images');
+    return { dir, images: new CollectionImageStore(migrated(new Database(':memory:')), dir) };
+  }
+
+  it('removes the file of an image a rename displaced', async () => {
+    const { dir, images } = await store();
+    await images.choose('films', 'custom:old', 'poster', PNG, SOURCE);
+    await images.choose('films', 'custom:new', 'poster', PNG, SOURCE);
+    expect(await readdir(dir)).toHaveLength(2);
+
+    // The collection already under the new name keeps its own image: the old key's goes.
+    await images.rename('films', 'custom:old', 'custom:new');
+
+    expect(await readdir(dir)).toHaveLength(1);
+    expect(images.get('films', 'custom:new', 'poster')).toBeDefined();
+  });
+
+  it('sweeps the files no choice names, but not one that was just written', async () => {
+    const { dir, images } = await store();
+    await images.choose('films', 'custom:a', 'poster', PNG, SOURCE);
+    const kept = (await readdir(dir))[0] as string;
+    await writeFile(join(dir, 'orphan-old.jpg'), 'x');
+    await writeFile(join(dir, 'orphan-new.jpg'), 'x');
+    const old = new Date(Date.now() - 2 * 3_600_000);
+    await utimes(join(dir, 'orphan-old.jpg'), old, old);
+
+    expect(await images.sweep()).toBe(1);
+
+    expect((await readdir(dir)).sort()).toEqual([kept, 'orphan-new.jpg'].sort());
   });
 });
 
@@ -166,6 +206,12 @@ describe('PlexClient collections', () => {
     });
   });
 
+  it('writes a collection’s id as one path segment, whatever Plex sent', async () => {
+    const { client, calls } = plex({});
+    await client.upload('9/../../x', 'poster', { bytes: JPEG, mime: 'image/jpeg' });
+    expect(calls[0]?.url).toBe('http://plex:32400/library/metadata/9%2F..%2F..%2Fx/posters');
+  });
+
   it('uploads the poster and the background as the body of a POST, with the image’s type', async () => {
     const { client, calls } = plex({});
     await client.upload('9', 'poster', { bytes: JPEG, mime: 'image/jpeg' });
@@ -214,7 +260,7 @@ describe('JellyfinClient collections', () => {
     return { client, calls };
   }
 
-  it('searches the box sets by name and checks the name again', async () => {
+  it('lists the box sets once and compares the name itself', async () => {
     const { client, calls } = jellyfin(
       JSON.stringify({
         Items: [
@@ -233,9 +279,15 @@ describe('JellyfinClient collections', () => {
     expect(Object.fromEntries(url.searchParams)).toEqual({
       IncludeItemTypes: 'BoxSet',
       Recursive: 'true',
-      SearchTerm: 'Dune - Saga',
+      EnableImages: 'false',
+      EnableUserData: 'false',
     });
     expect(calls[0]?.headers).toEqual({ Authorization: 'MediaBrowser Token="KEY"' });
+    // A second collection of the same send reuses the list.
+    expect(await client.find({ name: 'Absent', titles: [], libraryPath: '/films' })).toEqual({
+      status: 'missing',
+    });
+    expect(calls).toHaveLength(1);
   });
 
   it('uploads the poster as base64 text with the image’s type', async () => {
@@ -267,7 +319,7 @@ const saga: MetadataProvider = {
   ...fakeProvider,
   getMovieDetails: async (id) => {
     const details = await fakeProvider.getMovieDetails(id);
-    return details && id.id === DUNE.id
+    return details && (id.id === DUNE.id || id.id === ALIEN.id)
       ? { ...details, collection: { id: COLLECTION, name: 'Dune - Saga' } }
       : details;
   },
@@ -280,6 +332,7 @@ const saga: MetadataProvider = {
       parts: [
         { id: { provider: 'tmdb', id: 693134 }, title: 'Dune : Deuxième partie', year: 2024 },
         { id: DUNE, title: 'Dune', year: 2021 },
+        { id: ALIEN, title: 'Alien', year: 1979 },
       ],
     }),
 };
@@ -300,14 +353,20 @@ interface Task {
   outcomes: { key: string; sent: number; missing: number; failures: { error: string }[] }[];
 }
 
-async function screen(options: { plexKnows?: boolean } = {}) {
+async function screen(options: { plexKnows?: boolean; lone?: boolean } = {}) {
   const root = await makeDir();
   await put(join(root, 'Dune.2021.mkv'), 'dune');
+  if (!options.lone) {
+    await put(join(root, 'Alien.1979.mkv'), 'alien');
+  }
   const known = { plex: options.plexKnows ?? true, jellyfin: true };
   /** What Plex answers the next uploads, one each; 200 once the list is empty. */
   const plexUploads: number[] = [];
   /** What TMDB’s image server serves: another picture makes another hash. */
-  const served = { bytes: JPEG };
+  const served: { bytes: Uint8Array; during: (() => Promise<void>) | undefined } = {
+    bytes: JPEG,
+    during: undefined,
+  };
   const plex = await fakeServer((r: Received) => {
     if (r.url === '/library/sections') {
       return { body: SECTIONS_XML };
@@ -330,7 +389,10 @@ async function screen(options: { plexKnows?: boolean } = {}) {
   const h = await harness({
     createProvider: () => saga,
     configDir,
-    fetchImage: () => Promise.resolve(served.bytes),
+    fetchImage: async () => {
+      await served.during?.();
+      return served.bytes;
+    },
     config: {
       libraries: [
         {
@@ -428,7 +490,7 @@ describe('the Collections screen', () => {
       films: { year: number }[];
       tmdbImages: { poster: string | null; fanart: string | null };
     };
-    expect(one.films.map((film) => film.year)).toEqual([2021, 2024]);
+    expect(one.films.map((film) => film.year)).toEqual([1979, 2021, 2024]);
     expect(one.tmdbImages.poster).toBe('/collectionposter.jpg');
     expect(one.tmdbImages.fanart).toBeNull();
   });
@@ -446,6 +508,31 @@ describe('the Collections screen', () => {
     expect(one.status).toBe('pending');
     expect(plex.received).toEqual([]);
     expect(jellyfin.received).toEqual([]);
+  });
+
+  it('does not replace an image the owner chose while TMDB’s were being adopted', async () => {
+    const { h, settled, choose, collection, served } = await screen();
+    const OWNERS = Uint8Array.from([0xff, 0xd8, 0xff, 0xe0, 5, 5, 5, 5]);
+    // Adopting is fetching the image: the owner picks theirs in that very moment.
+    served.during = async () => {
+      served.during = undefined;
+      served.bytes = OWNERS;
+      expect((await choose('poster')).statusCode).toBe(204);
+      served.bytes = JPEG;
+    };
+    expect(
+      (await h.request('POST', '/api/libraries/films/collections/adopt-tmdb', {})).statusCode,
+    ).toBe(202);
+    const task = await settled();
+    expect(task.outcomes).toEqual([
+      { key: KEY, name: 'Dune - Saga', sent: 0, missing: 0, chosen: 0, failures: [] },
+    ]);
+    expect((await collection()).images.poster).not.toBeNull();
+    const file = await h.request(
+      'GET',
+      `/api/libraries/films/collections/${encodeURIComponent(KEY)}/images/poster/file`,
+    );
+    expect(new Uint8Array(file.rawPayload)).toEqual(OWNERS);
   });
 
   it('keeps a chosen image in Kinoshelf’s data and marks the servers `pending`, sending nothing', async () => {
@@ -546,6 +633,16 @@ describe('the Collections screen', () => {
     expect((await stateOf('plex'))?.state).toBe('sent');
   });
 
+  it('neither looks for nor sends a collection the library holds one movie of', async () => {
+    const { choose, send, jellyfin, stateOf } = await screen({ lone: true });
+    await choose('poster');
+    const before = jellyfin.received.length;
+    const task = await send();
+    expect(task.outcomes).toEqual([]);
+    expect(jellyfin.received).toHaveLength(before);
+    expect((await stateOf('jellyfin'))?.state).toBe('pending');
+  });
+
   it('marks a collection the server has not created `missing`, and sends it when it appears', async () => {
     const { choose, send, stateOf, known, scan, collection, plex } = await screen({
       plexKnows: false,
@@ -616,12 +713,12 @@ describe('renaming a collection of one’s own', () => {
     const items = (await h.request('GET', '/api/libraries/films/items')).json<{
       items: { id: string }[];
     }>().items;
-    await h.request('POST', '/api/libraries/films/execute', { items: items.map((i) => i.id) });
+    await h.select('films', { items: items.map((i) => i.id) });
     await h.app.jobs.idle();
     const filed = (await h.request('GET', '/api/libraries/films/items')).json<{
       items: { id: string }[];
     }>().items;
-    await h.request('PUT', '/api/libraries/films/collection', {
+    await h.write('PUT', '/api/libraries/films/collection', {
       items: filed.map((i) => i.id),
       choice: 'custom',
       name: 'Univers Arrakis',
@@ -645,12 +742,12 @@ describe('renaming a collection of one’s own', () => {
     expect(chosen.statusCode).toBe(204);
 
     const dry = await h.request('POST', url('/rename'), { name: 'Arrakis', dryRun: true });
-    expect(dry.json()).toMatchObject({ key: 'custom:arrakis', rewritten: 1, batchId: null });
+    expect(dry.json()).toMatchObject({ key: 'custom:arrakis', rewritten: 2, batchId: null });
     expect(await readFile(nfo, 'utf8')).toContain('<name>Univers Arrakis</name>');
 
-    const done = await h.request('POST', url('/rename'), { name: 'Arrakis' });
+    const done = await h.write('POST', url('/rename'), { name: 'Arrakis' });
     expect(done.statusCode).toBe(200);
-    expect(done.json()).toMatchObject({ key: 'custom:arrakis', movies: 1, rewritten: 1 });
+    expect(done.json()).toMatchObject({ key: 'custom:arrakis', movies: 2, rewritten: 2 });
     expect(await readFile(nfo, 'utf8')).toContain('<name>Arrakis</name>');
 
     const renamed = (await list()).collections;
@@ -659,6 +756,25 @@ describe('renaming a collection of one’s own', () => {
     expect(renamed[0]?.images.poster?.source.type).toBe('film');
     // What was sent under the old name is not the new collection's: its servers start again.
     expect(renamed[0]?.servers.map((s) => s.states.poster.state)).toEqual(['pending', 'pending']);
+  });
+
+  it('still reaches a collection whose name is as long as a name may be', async () => {
+    const { h, list } = await custom();
+    const name = 'é'.repeat(200);
+    const renamed = await h.write('POST', url('/rename'), { name });
+    expect(renamed.statusCode).toBe(200);
+    const longKey = (await list()).collections[0]?.key ?? '';
+    // Percent-encoded, far beyond the router's default of 100 characters.
+    expect(encodeURIComponent(longKey).length).toBeGreaterThan(150);
+    const film = (await list()).collections[0] as Summary & { films: { itemId: string }[] };
+    const at = (suffix: string) =>
+      `/api/libraries/films/collections/${encodeURIComponent(longKey)}${suffix}`;
+    const chosen = await h.request('PUT', at('/images/poster'), {
+      source: 'film',
+      value: film.films[0]?.itemId,
+    });
+    expect(chosen.statusCode).toBe(204);
+    expect((await h.request('GET', at('/images'))).statusCode).toBe(200);
   });
 
   it('refuses to rename a collection of TMDB’s', async () => {

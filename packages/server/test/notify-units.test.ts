@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
-import { deliver } from '../src/notify/delivery.js';
+import { deliver, MAX_RESPONSE_BYTES } from '../src/notify/delivery.js';
 import { createTranslator } from '@kinoshelf/i18n';
 import { DISCORD_COLORS } from '../src/notify/discord.js';
 import { buildRequest, type WebhookConfig } from '../src/notify/formats.js';
@@ -265,6 +265,30 @@ describe('deliver', () => {
     };
   };
 
+  it('gives up on an answer past the size limit, without asking again', async () => {
+    let asked = 0;
+    let pulled = 0;
+    const fetchMock = (() => {
+      asked += 1;
+      return Promise.resolve(
+        new Response(
+          new ReadableStream<Uint8Array>({
+            pull(controller) {
+              pulled += 1;
+              controller.enqueue(new Uint8Array(1_000_000));
+            },
+          }),
+        ),
+      );
+    }) as typeof fetch;
+    const result = await deliver(request, { fetch: fetchMock, sleep: sleeps().sleep });
+    expect(result).toMatchObject({ ok: false, attempts: 1 });
+    expect(result.error).not.toContain('SECRET');
+    expect(asked).toBe(1);
+    // Not forever: the limit, and what the stream had buffered.
+    expect(pulled).toBeLessThan(MAX_RESPONSE_BYTES / 1_000_000 + 10);
+  });
+
   it('does not follow a redirect, which would carry the token to another host', async () => {
     const seen: (RequestInit | undefined)[] = [];
     const fetchMock = ((_: unknown, init?: RequestInit) => {
@@ -319,6 +343,30 @@ describe('deliver', () => {
       status: 401,
       attempts: 1,
     });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(calls).toEqual([]);
+  });
+
+  it('waits longer for an image upload and does not send it again after a timeout', async () => {
+    const timeout = Object.assign(new Error('aborted'), { name: 'TimeoutError' });
+    const fetchMock = vi.fn(() => Promise.reject(timeout));
+    const { calls, sleep } = sleeps();
+    const result = await deliver({ ...request, upload: true }, { fetch: fetchMock, sleep });
+    expect(result).toMatchObject({ ok: false, attempts: 1, error: 'timeout' });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(calls).toEqual([]);
+    // Any other call is still sent again.
+    const other = vi.fn(() => Promise.reject(timeout));
+    await deliver(request, { fetch: other, sleep });
+    expect(other).toHaveBeenCalledTimes(3);
+  });
+
+  it('does not send a message again after a timeout, which may have been delivered', async () => {
+    const timeout = Object.assign(new Error('aborted'), { name: 'TimeoutError' });
+    const fetchMock = vi.fn(() => Promise.reject(timeout));
+    const { calls, sleep } = sleeps();
+    const result = await deliver({ ...request, once: true }, { fetch: fetchMock, sleep });
+    expect(result).toMatchObject({ ok: false, attempts: 1, error: 'timeout' });
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(calls).toEqual([]);
   });

@@ -1,9 +1,10 @@
 import { existsSync } from 'node:fs';
-import { readdir, readFile, writeFile } from 'node:fs/promises';
+import { chmod, readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { ReadableStreamDefaultReader } from 'node:stream/web';
 import { afterEach, describe, expect, it } from 'vitest';
-import { LogStore, parseLine, scrub } from '../src/logs.js';
+import { clampLine, LogStore, MAX_LINE_BYTES, parseLine, scrub } from '../src/logs.js';
+import { oidcSecrets } from '../src/oidc-config.js';
 import { cleanup, harness, makeDir } from './harness.js';
 
 afterEach(cleanup);
@@ -36,6 +37,33 @@ describe('scrub', () => {
       'http://plex/?X-Plex-Token=•••• done',
     );
     expect(scrub('Authorization: Bearer abc.def-ghi', [])).toBe('Authorization: Bearer ••••');
+  });
+});
+
+describe('clampLine', () => {
+  const line = (fields: Record<string, unknown>): string =>
+    JSON.stringify({ time: '2026-01-01T00:00:00.000Z', level: 40, msg: 'hello', ...fields });
+
+  it('leaves a normal line alone', () => {
+    expect(clampLine(line({ ip: '1.2.3.4' }))).toBe(line({ ip: '1.2.3.4' }));
+  });
+
+  it('cuts a huge text field and stays a line the page can read', () => {
+    const clamped = clampLine(line({ cause: 'x'.repeat(100_000) }));
+    expect(clamped.length).toBeLessThan(MAX_LINE_BYTES);
+    const entry = parseLine(clamped, 1);
+    expect(entry?.message).toBe('hello');
+    expect(String(entry?.data.cause)).toMatch(/^x+…$/);
+  });
+
+  it('keeps the message of a line with many fields, or no JSON at all', () => {
+    const many = Object.fromEntries(
+      Array.from({ length: 200 }, (_, i) => [`k${String(i)}`, 'y'.repeat(1900)]),
+    );
+    const manyEntry = parseLine(clampLine(line(many)), 1);
+    expect(manyEntry?.message).toBe('hello');
+    expect(manyEntry?.data.truncated).toBe(true);
+    expect(clampLine('z'.repeat(50_000)).length).toBeLessThan(MAX_LINE_BYTES);
   });
 });
 
@@ -72,6 +100,34 @@ describe('parseLine', () => {
 });
 
 describe('LogStore', () => {
+  it('keeps a line with a huge value short, and still readable', () => {
+    const echoed: string[] = [];
+    const store = new LogStore({ echo: (text) => echoed.push(text) });
+    store.write(line(INFO, 'big', { cause: 'x'.repeat(200_000) }));
+    const [entry] = store.page({ limit: 1 }).entries;
+    expect(entry?.message).toBe('big');
+    expect(String(entry?.data.cause).length).toBeLessThan(MAX_LINE_BYTES);
+    expect((echoed[0] ?? '').length).toBeLessThan(MAX_LINE_BYTES);
+  });
+
+  it('pages back with `before` and says how much is left', () => {
+    const store = new LogStore();
+    for (let i = 1; i <= 5; i++) {
+      store.write(line(INFO, `line ${i}`));
+    }
+    const first = store.page({ limit: 2 });
+    expect(first.entries.map((e) => e.message)).toEqual(['line 5', 'line 4']);
+    expect(first.total).toBe(5);
+    expect(first.older).toBe(3);
+    const second = store.page({ limit: 2, before: first.entries[1]?.seq ?? 0 });
+    expect(second.entries.map((e) => e.message)).toEqual(['line 3', 'line 2']);
+    expect(second.older).toBe(1);
+    const last = store.page({ limit: 2, before: second.entries[1]?.seq ?? 0 });
+    expect(last.entries.map((e) => e.message)).toEqual(['line 1']);
+    expect(last.older).toBe(0);
+    expect(last.total).toBe(5);
+  });
+
   it('lists newest first, and filters by level, component, text and age', () => {
     const store = new LogStore();
     const old = new Date(Date.now() - 3 * 3_600_000).toISOString();
@@ -142,6 +198,14 @@ describe('LogStore', () => {
     );
   });
 
+  it('wipes the OIDC client secret, whether the file or the environment holds it', () => {
+    const secrets = oidcSecrets(
+      { oidc: { issuer: 'https://id.example', clientId: 'k', clientSecret: 'FILE-SECRET-1' } },
+      { KINOSHELF_OIDC_CLIENT_SECRET: 'ENV-SECRET-2' },
+    );
+    expect(scrub('a FILE-SECRET-1 b ENV-SECRET-2', secrets)).toBe('a •••• b ••••');
+  });
+
   it('skips a line that is not pino’s', () => {
     const store = new LogStore();
     store.write('not json\n');
@@ -173,6 +237,27 @@ describe('LogStore', () => {
       'kinoshelf.log.2',
     ]);
     expect(existsSync(join(directory, 'kinoshelf.log.3'))).toBe(false);
+  });
+
+  it('keeps its files and folder to the owner, the ones from before included', async () => {
+    const root = await makeDir();
+    const directory = join(root, 'logs');
+    const store = new LogStore({ directory });
+    await store.open();
+    store.write(line(INFO, 'private'));
+    await store.close();
+    const modeOf = async (path: string): Promise<number> => (await stat(path)).mode & 0o777;
+    expect(await modeOf(directory)).toBe(0o700);
+    expect(await modeOf(join(directory, 'kinoshelf.log'))).toBe(0o600);
+
+    await chmod(join(directory, 'kinoshelf.log'), 0o644);
+    await writeFile(join(directory, 'kinoshelf.log.1'), 'old\n', { mode: 0o644 });
+    await chmod(join(directory, 'kinoshelf.log.1'), 0o644);
+    const again = new LogStore({ directory });
+    await again.open();
+    await again.close();
+    expect(await modeOf(join(directory, 'kinoshelf.log'))).toBe(0o600);
+    expect(await modeOf(join(directory, 'kinoshelf.log.1'))).toBe(0o600);
   });
 
   it('writes a burst of lines to the file without a stream (Node 26 crashed on buffered writes)', async () => {

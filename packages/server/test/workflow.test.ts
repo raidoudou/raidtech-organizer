@@ -436,6 +436,7 @@ describe('a transfer in progress', () => {
           },
           undoneEntryIds: (batchId) => real.undoneEntryIds(batchId),
           madeFileIdentity: (path) => real.madeFileIdentity(path),
+          madeFilesUnder: (root) => real.madeFilesUnder(root),
           madeFileSource: (path) => real.madeFileSource(path),
           hasBatches: () => real.hasBatches(),
           batches: (limit) => real.batches(limit),
@@ -723,6 +724,50 @@ describe('POST /api/batches/{id}/undo', () => {
 
     await h.undo(batchId);
     expect((await read()).undo).toMatchObject({ status: 'done', dryRun: false });
+  });
+
+  it('undoes one batch at a time: a second, even of another batch, waits', async () => {
+    const h = await harness();
+    const first = await analyzed(h);
+    const one = await transfer(h, first.jobId);
+    const source = await makeDir();
+    await put(join(source, 'Alien.1979.mkv'));
+    const alien = (await h.request('POST', '/api/jobs', { path: source, apply: true })).json<{
+      id: string;
+    }>();
+    await h.app.jobs.idle();
+    const two = (await h.request('GET', `/api/jobs/${alien.id}`)).json<{
+      execution: ExecutionRecord;
+    }>().execution.batchId;
+
+    const started = await h.request('POST', `/api/batches/${one.batchId}/undo`, { dryRun: true });
+    expect(started.statusCode).toBe(202);
+    const refused = await h.request('POST', `/api/batches/${two}/undo`, { dryRun: true });
+    expect(refused.statusCode).toBe(409);
+    expect(refused.json()).toEqual({ error: { code: 'batch.another-undo-running' } });
+    const status = async (): Promise<string | undefined> =>
+      (await h.request('GET', `/api/batches/${one.batchId}/undo`)).json<{
+        undo: { status: string } | null;
+      }>().undo?.status;
+    while ((await status()) === 'running') {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    expect((await h.undo(two)).statusCode).toBe(200);
+  });
+
+  it('refuses to undo a batch whose transfer is still being written', async () => {
+    const h = await harness();
+    const { jobId } = await analyzed(h);
+    const execution = await transfer(h, jobId);
+    const { batchId } = execution;
+    for (const status of ['running', 'queued']) {
+      h.database.prepare('UPDATE executions SET status = ? WHERE id = ?').run(status, execution.id);
+      const refused = await h.undo(batchId);
+      expect(refused.statusCode).toBe(409);
+      expect(refused.json()).toEqual({ error: { code: 'batch.execution-running' } });
+    }
+    h.database.prepare("UPDATE executions SET status = 'done' WHERE id = ?").run(execution.id);
+    expect((await h.undo(batchId)).statusCode).toBe(200);
   });
 
   it('refuses a batch already undone with 409, and answers 404 for an unknown one', async () => {

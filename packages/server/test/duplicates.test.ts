@@ -1,14 +1,17 @@
 import { link, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Database, type ParsedMedia } from '@kinoshelf/core';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { migrated } from '../src/database.js';
-import { DuplicateFinder } from '../src/duplicates.js';
-import type { Entry } from '../src/entries.js';
+import { DuplicateFinder, DuplicateScope } from '../src/duplicates.js';
+import { EntryStore, type Entry } from '../src/entries.js';
 import { LibraryItemStore, type LibraryItem } from '../src/library-items.js';
-import { cleanup, makeDir, put } from './harness.js';
+import { cleanup, harness, makeDir, put } from './harness.js';
 
-afterEach(cleanup);
+afterEach(() => {
+  vi.restoreAllMocks();
+  return cleanup();
+});
 
 const row = (path: string, extra: Partial<LibraryItem>): LibraryItem => ({
   libraryId: 'films',
@@ -109,6 +112,20 @@ describe('DuplicateFinder, for a movie', () => {
     });
   });
 
+  it('never takes a file of the library for a duplicate of itself', async () => {
+    const { store, finder, library } = await setup();
+    const there = await put(join(library, 'Short (2020).mkv'), 'a short film');
+    store.put(row(there, {}));
+    expect(await finder.verdict(arrival(there), 'films', 438631)).toBeNull();
+    // Its own version of the work is still told apart.
+    const other = await put(join(library, 'Short (2020) - 2160p.mkv'), 'a much bigger remux of it');
+    store.put(row(other, {}));
+    expect(await finder.verdict(arrival(there), 'films', 438631)).toMatchObject({
+      kind: 'other-version',
+      path: other,
+    });
+  });
+
   it('says nothing when the arrival itself is gone', async () => {
     const { store, finder, library, inbox } = await setup();
     store.put(row(await put(join(library, 'Dune (2021).mkv'), 'dune'), {}));
@@ -176,5 +193,41 @@ describe('DuplicateFinder, for an episode', () => {
         1,
       ),
     ).toBeNull();
+  });
+});
+
+describe('the files of a release or of an analysis', () => {
+  it('share what they read of the library: its rows once, each file of it `stat`ed once', async () => {
+    const { store, finder, library, inbox } = await setup();
+    const episode = (n: number, path: string) =>
+      row(path, { kind: 'series', tmdbId: 7, season: 1, episode: n, title: 'Show' });
+    // One file holding two episodes: both arrivals below overlap it.
+    const there = await put(join(library, 'Show S01E01-E02.mkv'), 'both');
+    store.put(episode(1, there));
+    store.put({ ...episode(1, there), episodeEnd: 2 });
+    const ofShow = vi.spyOn(store, 'ofShow');
+    const scope = new DuplicateScope();
+    for (const n of [1, 2]) {
+      const parsed = { kind: 'episode', season: 1, episodes: [n] } as const;
+      const file = await put(join(inbox, `Show.S01E0${String(n)}.mkv`), 'x');
+      await finder.verdict(arrival(file, parsed), 'films', 7, scope);
+    }
+    expect(ofShow).toHaveBeenCalledTimes(1);
+    expect(scope.stats.size).toBe(1);
+  });
+
+  it('are stored in one write per lot when an arrival folder is analysed', async () => {
+    const h = await harness();
+    const inbox = await makeDir();
+    for (let i = 0; i < 30; i++) {
+      await put(join(inbox, `Dune.2021.${String(i)}.mkv`), 'x');
+    }
+    const setDuplicate = vi.spyOn(EntryStore.prototype, 'setDuplicate');
+    const setDuplicates = vi.spyOn(EntryStore.prototype, 'setDuplicates');
+    await h.request('POST', '/api/jobs', { path: inbox });
+    await h.app.jobs.idle();
+    expect(setDuplicates).toHaveBeenCalledTimes(1);
+    // Inside that one transaction, a statement per file: never a commit per file.
+    expect(setDuplicate.mock.calls.length).toBeGreaterThanOrEqual(30);
   });
 });

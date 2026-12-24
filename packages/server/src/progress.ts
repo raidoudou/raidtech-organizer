@@ -1,3 +1,5 @@
+import type { EventScope } from './events.js';
+
 /** Where an analysis is: looking for videos, reading their names, matching them, or building the plan. */
 export type ScanPhase = 'discover' | 'read' | 'identify' | 'plan';
 
@@ -16,6 +18,11 @@ export interface ScanProgress {
 
 /** What a client shows of a running transfer: files settled out of the files it will go through. */
 export interface TransferProgress {
+  /**
+   * `files`: videos being settled. `library`: they are all settled and the library's rows are being
+   * written (`done` of `total` rows), which is no longer a matter of one file at a time.
+   */
+  readonly phase: 'files' | 'library';
   readonly done: number;
   readonly total: number;
   /** The last file settled (its source path). */
@@ -39,15 +46,36 @@ export const NOTIFY_INTERVAL_MS = 500;
  * only means something while the job runs, and a restart runs the job again from the start. The
  * idle time is computed here, so it does not depend on the clock of the browser.
  */
+interface Pending {
+  all: boolean;
+  libraries: Set<string>;
+  folders: Set<string>;
+  jobs: Set<string>;
+  entries: Set<string>;
+}
+
+const emptyPending = (): Pending => ({
+  all: false,
+  libraries: new Set(),
+  folders: new Set(),
+  jobs: new Set(),
+  entries: new Set(),
+});
+
 export class ProgressTracker {
   private readonly states = new Map<string, State>();
   private readonly transfers = new Map<string, TransferProgress>();
   private lastNotified = 0;
   private timer: NodeJS.Timeout | undefined;
+  /** What moved since the last announcement: a scope added up, or everything. */
+  private pending: Pending = emptyPending();
+  private readonly transferJobs = new Map<string, string>();
+  /** Told where each analysis is (the measure of the event loop, by phase). */
+  onPhase: ((jobId: string, phase: ScanPhase | 'end') => void) | undefined;
 
   constructor(
-    /** Tells the clients something moved (the `progress` topic, with no payload). */
-    private readonly notify: () => void,
+    /** Tells the clients something moved (the `progress` topic) and what it is about, `undefined` for anything. */
+    private readonly notify: (scope: EventScope | undefined) => void,
     private readonly now: () => number = Date.now,
   ) {}
 
@@ -60,7 +88,8 @@ export class ProgressTracker {
       current: null,
       movedAt: this.now(),
     });
-    this.changed();
+    this.onPhase?.(jobId, 'discover');
+    this.changed({ jobIds: [jobId] });
   }
 
   found(jobId: string, found: number): void {
@@ -69,6 +98,7 @@ export class ProgressTracker {
 
   /** The walk is over: every video is known, no name is read yet. */
   discovered(jobId: string, total: number): void {
+    this.onPhase?.(jobId, 'read');
     this.update(jobId, { phase: 'read', found: total, done: 0, total });
   }
 
@@ -79,6 +109,7 @@ export class ProgressTracker {
 
   /** Every name is read: matching begins, none is matched yet. */
   identifying(jobId: string): void {
+    this.onPhase?.(jobId, 'identify');
     this.update(jobId, { phase: 'identify', done: 0 });
   }
 
@@ -87,29 +118,55 @@ export class ProgressTracker {
   }
 
   planning(jobId: string): void {
+    this.onPhase?.(jobId, 'plan');
     this.update(jobId, { phase: 'plan' });
   }
 
   finish(jobId: string): void {
     this.states.delete(jobId);
+    this.onPhase?.(jobId, 'end');
   }
 
   /** A transfer begins: `total` files to settle, none yet. */
-  startTransfer(executionId: string, total: number): void {
-    this.transfers.set(executionId, { done: 0, total, current: null });
-    this.changed();
+  startTransfer(executionId: string, total: number, jobId?: string): void {
+    this.transfers.set(executionId, { phase: 'files', done: 0, total, current: null });
+    if (jobId !== undefined) {
+      this.transferJobs.set(executionId, jobId);
+    }
+    this.changed(this.transferScope(executionId));
   }
 
   transferred(executionId: string, done: number, current: string): void {
     const state = this.transfers.get(executionId);
     if (state) {
       this.transfers.set(executionId, { ...state, done, current });
-      this.changed();
+      this.changed(this.transferScope(executionId));
     }
+  }
+
+  /** The files are settled: the library's rows are being written, `written` of `rows` so far. */
+  writing(executionId: string, written: number, rows: number): void {
+    const state = this.transfers.get(executionId);
+    if (state) {
+      this.transfers.set(executionId, {
+        phase: 'library',
+        done: written,
+        total: rows,
+        current: null,
+      });
+      this.changed(this.transferScope(executionId));
+    }
+  }
+
+  /** A transfer's files may land in any library, so only its job is named. */
+  private transferScope(executionId: string): EventScope | undefined {
+    const jobId = this.transferJobs.get(executionId);
+    return jobId === undefined ? undefined : { jobIds: [jobId] };
   }
 
   finishTransfer(executionId: string): void {
     this.transfers.delete(executionId);
+    this.transferJobs.delete(executionId);
   }
 
   transferOf(executionId: string): TransferProgress | undefined {
@@ -160,27 +217,75 @@ export class ProgressTracker {
       return;
     }
     Object.assign(state, change, { movedAt: this.now() });
-    this.changed();
+    this.changed({ jobIds: [jobId] });
   }
 
   /** Leading and trailing: the first change is told at once, the ones after it once per interval. */
-  /** Anything else running in the background (a tidy-up) tells the clients it moved through here. */
-  announce(): void {
-    this.changed();
+  /**
+   * Anything else running in the background (a tidy-up, a validation) tells the clients it moved
+   * through here, with what it is about when it knows (no scope: everything).
+   */
+  announce(scope?: EventScope): void {
+    this.changed(scope);
   }
 
-  private changed(): void {
+  private changed(scope: EventScope | undefined): void {
+    if (scope === undefined) {
+      this.pending.all = true;
+    } else {
+      // Every part of a scope is kept: a task that names only its library (a collection change)
+      // must still be told, or the page waiting for its end waits for ever.
+      for (const id of scope.libraryIds ?? []) {
+        this.pending.libraries.add(id);
+      }
+      for (const id of scope.folderIds ?? []) {
+        this.pending.folders.add(id);
+      }
+      for (const id of scope.jobIds ?? []) {
+        this.pending.jobs.add(id);
+      }
+      for (const id of scope.entryIds ?? []) {
+        this.pending.entries.add(id);
+      }
+    }
     const wait = this.lastNotified + NOTIFY_INTERVAL_MS - this.now();
     if (wait <= 0) {
-      this.lastNotified = this.now();
-      this.notify();
+      // A timer still waiting would find nothing left to tell, and say "everything" for it.
+      clearTimeout(this.timer);
+      this.timer = undefined;
+      this.flush();
       return;
     }
     this.timer ??= setTimeout(() => {
       this.timer = undefined;
-      this.lastNotified = this.now();
-      this.notify();
+      this.flush();
     }, wait);
     this.timer.unref();
+  }
+
+  /** One announcement for the burst: the scopes added up, or everything if any of them was. */
+  private flush(): void {
+    const { all, libraries, folders, jobs, entries } = this.pending;
+    if (
+      !all &&
+      libraries.size === 0 &&
+      folders.size === 0 &&
+      jobs.size === 0 &&
+      entries.size === 0
+    ) {
+      return;
+    }
+    this.pending = emptyPending();
+    this.lastNotified = this.now();
+    this.notify(
+      all
+        ? undefined
+        : {
+            ...(libraries.size > 0 && { libraryIds: [...libraries] }),
+            ...(folders.size > 0 && { folderIds: [...folders] }),
+            ...(jobs.size > 0 && { jobIds: [...jobs] }),
+            ...(entries.size > 0 && { entryIds: [...entries] }),
+          },
+    );
   }
 }

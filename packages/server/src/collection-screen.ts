@@ -16,7 +16,12 @@ import {
   type StoredImage,
   type SyncState,
 } from './collection-images.js';
-import { hasCollections, type CollectionEditor, type CollectionStore } from './collections.js';
+import {
+  hasCollections,
+  type CollectionEditor,
+  type CollectionStore,
+  type WriteProgress,
+} from './collections.js';
 import { fetchCustomImage } from './custom-image.js';
 import {
   customCollectionKey,
@@ -122,6 +127,13 @@ export interface CollectionScreenDeps {
 }
 
 const IMAGE_PATH = /^\/[A-Za-z0-9]{1,64}\.(jpg|png)$/;
+/**
+ * Plex and Jellyfin make a collection from the NFO's `<set>` only once two movies share it, so a
+ * saga the library holds one movie of is neither looked for nor sent (a lone movie would only cost
+ * a search to hear "none"). Mirrored by `MIN_FILMS` of the web.
+ */
+const MIN_FILMS = 2;
+
 const MIME = { jpeg: 'image/jpeg', png: 'image/png' } as const;
 
 const tmdbIdOf = (key: string): number | null =>
@@ -296,9 +308,29 @@ export class CollectionScreen {
     type: CollectionImageType,
     choice: ChoiceInput,
   ): Promise<void> {
-    const collection = this.find(library, key);
+    await this.store(library, key, type, choice, false);
+  }
+
+  /**
+   * `onlyIfNone`: the image is fetched first, which takes a while, so what the owner chose in the
+   * meantime is looked at again right before writing, and wins. Answers whether it wrote.
+   */
+  private async store(
+    library: LibraryConfig,
+    key: string,
+    type: CollectionImageType,
+    choice: ChoiceInput,
+    onlyIfNone: boolean,
+    /** The collection when the caller holds it already: finding it rebuilds the whole screen's list. */
+    known?: CollectionSummary,
+  ): Promise<boolean> {
+    const collection = known ?? this.find(library, key);
     const { image, source } = await this.fetch(library, collection, type, choice);
+    if (onlyIfNone && this.deps.images.get(library.id, key, type) !== undefined) {
+      return false;
+    }
     await this.deps.images.choose(library.id, key, type, image, source);
+    return true;
   }
 
   private async fetch(
@@ -371,24 +403,28 @@ export class CollectionScreen {
 
   /**
    * Renames an owner's own collection on all its movies, rewriting their NFO, and keeps the image
-   * chosen. `dryRun` only counts the NFO a real run would write.
+   * chosen. Checked now; `count` only counts the NFO a real run would write, and `run` writes them.
    */
-  async rename(library: LibraryConfig, key: string, name: string, dryRun: boolean) {
+  prepareRename(library: LibraryConfig, key: string, name: string) {
     const collection = this.find(library, key);
     if (!collection.custom) {
       throw new ApiError(409, 'collection.not-custom');
     }
     const works = this.deps.items.collectionWorks(library.id).filter((work) => work.key === key);
-    const result = await this.deps.editor.apply(
+    const change = this.deps.editor.prepare(
       library,
       works.map((work) => itemId(work.leadPath)),
       { mode: 'custom', name },
-      { dryRun },
     );
-    if (!dryRun) {
-      this.deps.images.rename(library.id, key, customCollectionKey(name));
-    }
-    return { ...result, key: customCollectionKey(name) };
+    const renamed = customCollectionKey(name);
+    return {
+      count: () => ({ ...change.count(), key: renamed }),
+      run: async (onProgress?: WriteProgress) => {
+        const result = await change.run(onProgress);
+        await this.deps.images.rename(library.id, key, renamed);
+        return { ...result, key: renamed };
+      },
+    };
   }
 
   /** What a server needs to find a collection. */
@@ -411,6 +447,7 @@ export class CollectionScreen {
   ): Promise<SendOutcome[]> {
     const wanted = this.list(library).collections.filter(
       (collection) =>
+        collection.held >= MIN_FILMS &&
         (keys === undefined || keys.includes(collection.key)) &&
         collection.servers.some((server) =>
           Object.values(server.states).some((state) =>
@@ -451,8 +488,19 @@ export class CollectionScreen {
           continue;
         }
         try {
-          await this.choose(library, collection.key, type, { source: 'tmdb', value: path });
-          chosen += 1;
+          // A choice the owner makes while this runs is theirs, not to be replaced by TMDB's.
+          if (
+            await this.store(
+              library,
+              collection.key,
+              type,
+              { source: 'tmdb', value: path },
+              true,
+              collection,
+            )
+          ) {
+            chosen += 1;
+          }
         } catch (error) {
           this.deps.log.warn(
             `${collection.name}: TMDB's ${type} could not be chosen (${error instanceof Error ? error.message : String(error)})`,
@@ -494,9 +542,23 @@ export class CollectionScreen {
         continue;
       }
       const target = this.targetOf(library, collection);
+      let absent = false;
       for (const type of types) {
+        if (absent) {
+          // The first image found no collection here: asking the server again would say the same
+          // (and cost a search of its own, a slow one on Jellyfin).
+          this.deps.images.setSync(library.id, collection.key, type, server.kind, {
+            state: 'missing',
+            hash: null,
+            at: new Date().toISOString(),
+            message: null,
+          });
+          missing += 1;
+          continue;
+        }
         const image = collection.images[type] as StoredImage;
         const result = await this.sendOne(library, collection, server, target, type, image);
+        absent = result === 'missing';
         if (result === 'sent') {
           sent += 1;
         } else if (result === 'missing') {
@@ -587,10 +649,12 @@ export class CollectionScreen {
       return [];
     }
     const { images } = this.deps;
-    const candidates = this.list(library).collections.filter((collection) =>
-      collection.servers.some((server) =>
-        Object.values(server.states).some((state) => state.state === 'missing'),
-      ),
+    const candidates = this.list(library).collections.filter(
+      (collection) =>
+        collection.held >= MIN_FILMS &&
+        collection.servers.some((server) =>
+          Object.values(server.states).some((state) => state.state === 'missing'),
+        ),
     );
     const outcomes: SendOutcome[] = [];
     for (const collection of candidates) {

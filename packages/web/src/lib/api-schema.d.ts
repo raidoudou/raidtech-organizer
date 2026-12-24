@@ -66,6 +66,10 @@ export interface paths {
                             authenticated: boolean;
                             /** @description No API key exists yet: the first launch can create one (`POST /api/setup/api-key`). */
                             setup?: boolean;
+                            /** @description Single sign-on, when a provider is set up and an identity is linked: the sign-in page then offers a button that starts `GET /api/auth/oidc/start`. */
+                            oidc: {
+                                label: string;
+                            } | null;
                             /** @description What to type to run the server's commands, such as `api-key create`. */
                             command: string;
                         };
@@ -282,6 +286,92 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/auth/oidc/start": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Start a sign-in (or the link of the account) through the identity provider
+         * @description A navigation, not an API call: it answers with a redirect to the provider, or back to the page with `signin-error` / `sso-error` and the code of the refusal.
+         */
+        get: {
+            parameters: {
+                query?: {
+                    /** @description `signin` (default) or `link`. */
+                    purpose?: string;
+                    /** @description A path of this server to come back to. */
+                    return?: string;
+                };
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Default Response */
+                302: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Default Response */
+                303: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/auth/oidc/callback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Where the identity provider sends the browser back
+         * @description A navigation: the sign-in ends with a redirect to the page asked for, or back to the sign-in page (or the settings, for a link) with the code of the refusal.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Default Response */
+                303: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/events": {
         parameters: {
             query?: never;
@@ -291,7 +381,7 @@ export interface paths {
         };
         /**
          * Stream of changes (Server-Sent Events)
-         * @description Each event is named after what changed (`jobs`, `progress`, `arrivals`, `history`, `settings`, `logs`, `tmdb`, `health`) and carries no data: refetch the matching list. `progress` is only where a running analysis is (`GET /api/jobs/{id}`), at most twice a second; `jobs` is a job queued, started or ended; `logs` is lines written, at most twice a second; `tmdb` is TMDB counts written, every few seconds at most; `health` is the number of errors (`GET /api/health`) that changed. A `ready` event opens the stream.
+         * @description Server-Sent Events. A `ready` event opens the stream, then `activity` with the current state. Each event is named after what changed: `jobs` (a job queued, started or ended), `progress` (where a running analysis, transfer or background task is), `arrivals` (what waits in Arrivals), `history`, `settings`, `logs` (lines written), `tmdb` (TMDB counts written), `health` (the number of errors changed) and `activity`. `data` is always a JSON object. **A list or a view** (every event but `activity`) says only that it changed: refetch the matching REST list. Its `data` is its scope when the emitter knows it, any of `libraryIds` (libraries organized in place), `folderIds` (arrival folders), `jobIds` and `entryIds`. A view needs to refetch only when the scope names what it shows. `{}`, no field at all, means everything: refetch. A transfer of an arrival folder, or of a path sent by hand, names no library, since its files land in others. **`activity`** is a small state the same for every client, so it carries it whole: `{ "tasks": [...] }`, the shape of `GET /api/activity`. It is sent when the list changes and right after `ready`; a finished task leaves it by an `activity` the server sends by itself, so a client keeps no timer. **Limits:** `progress`, `activity` and `logs` are sent at most twice a second, the scopes gathered meanwhile added up (one that names nothing makes the whole of them mean everything), and the last state of a burst is always sent; `tmdb` every few seconds at most. A comment line every 20 seconds keeps the connection open. At most 64 streams at once (503 `events.too-many`). The browser reconnects by itself, after which a client refetches what it shows.
          */
         get: {
             parameters: {
@@ -389,6 +479,24 @@ export interface paths {
                                     to: string;
                                 }[];
                             } | null;
+                            /** @description Sign-in through an OpenID Connect provider. `source` is `env` when `KINOSHELF_OIDC_ISSUER` is set: the whole block then comes from the environment and cannot be changed here (409 `settings.oidc-from-env`). The secret is never returned. */
+                            oidc: {
+                                /** @enum {string|null} */
+                                source: "env" | "file" | null;
+                                issuer: string | null;
+                                clientId: string | null;
+                                secretConfigured: boolean;
+                                scopes: string[];
+                                usernameClaim: string;
+                                buttonLabel: string | null;
+                                /** @description What to register at the provider: the address of the callback. */
+                                redirectUri: string;
+                                /** @description What the account of this session is linked to at the provider. */
+                                identity: {
+                                    value: string;
+                                    linkedAt: string;
+                                } | null;
+                            };
                             webhooks: {
                                 /** @description Names this webhook in a `PATCH`. */
                                 id: string;
@@ -505,6 +613,15 @@ export interface paths {
                                 to: string;
                             }[] | null;
                         } | null;
+                        oidc?: {
+                            /** Format: uri */
+                            issuer: string;
+                            clientId: string;
+                            clientSecret?: string;
+                            scopes?: string[] | null;
+                            usernameClaim?: string | null;
+                            buttonLabel?: string | null;
+                        } | null;
                         webhooks?: {
                             id?: string;
                             /** Format: uri */
@@ -582,6 +699,24 @@ export interface paths {
                                     to: string;
                                 }[];
                             } | null;
+                            /** @description Sign-in through an OpenID Connect provider. `source` is `env` when `KINOSHELF_OIDC_ISSUER` is set: the whole block then comes from the environment and cannot be changed here (409 `settings.oidc-from-env`). The secret is never returned. */
+                            oidc: {
+                                /** @enum {string|null} */
+                                source: "env" | "file" | null;
+                                issuer: string | null;
+                                clientId: string | null;
+                                secretConfigured: boolean;
+                                scopes: string[];
+                                usernameClaim: string;
+                                buttonLabel: string | null;
+                                /** @description What to register at the provider: the address of the callback. */
+                                redirectUri: string;
+                                /** @description What the account of this session is linked to at the provider. */
+                                identity: {
+                                    value: string;
+                                    linkedAt: string;
+                                } | null;
+                            };
                             webhooks: {
                                 /** @description Names this webhook in a `PATCH`. */
                                 id: string;
@@ -861,6 +996,147 @@ export interface paths {
             };
         };
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/auth/oidc/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Check the saved OIDC settings against the provider
+         * @description Reads the provider’s discovery document and keys (10 seconds at most). What is tested is what is saved, not what a form holds.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Default Response */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            ok: boolean;
+                            issuer: string;
+                            methods: string[];
+                        };
+                    };
+                };
+                /** @description Default Response */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            error: {
+                                code: string;
+                                params?: {
+                                    [key: string]: string | number;
+                                };
+                            };
+                        };
+                    };
+                };
+                /** @description Default Response */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            error: {
+                                code: string;
+                                params?: {
+                                    [key: string]: string | number;
+                                };
+                            };
+                        };
+                    };
+                };
+                /** @description Default Response */
+                502: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            error: {
+                                code: string;
+                                params?: {
+                                    [key: string]: string | number;
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/auth/oidc/identity": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Unlink the account of the session from its identity at the provider */
+        delete: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Default Response */
+                204: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Default Response */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            error: {
+                                code: string;
+                                params?: {
+                                    [key: string]: string | number;
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
         options?: never;
         head?: never;
         patch?: never;
@@ -2366,7 +2642,7 @@ export interface paths {
         put?: never;
         /**
          * Renames an owner’s own collection on all its movies
-         * @description Changes the name of the override of every movie of a `custom:` collection and writes their NFO again (one per version in a multi-version movie), keeping the image chosen. `dryRun` only counts the NFO. 409 `collection.not-custom` for a collection of TMDB’s.
+         * @description Changes the name of the override of every movie of a `custom:` collection and writes their NFO again (one per version in a multi-version movie), keeping the image chosen. `dryRun` only counts the NFO and answers 200; a real run answers 202 at once with the task, which `GET …/collection/write` follows (it reads each movie and writes its NFO again, which takes as long as the collection is long). 409 `collection.not-custom` for a collection of TMDB’s, 409 `collection.write-in-progress` and 409 `collection.write-busy` (an undo, a tidy-up or a run of IMDb ratings is rewriting files).
          */
         post: {
             parameters: {
@@ -2394,16 +2670,57 @@ export interface paths {
                     };
                     content: {
                         "application/json": {
-                            /** @description The collection’s key under its new name. */
-                            key: string;
+                            /** @description A rename: the collection’s key under its new name. */
+                            key?: string;
                             movies: number;
-                            /** @description NFO written (or to write, for a dry run). */
+                            /** @description NFO written again. */
                             rewritten: number;
+                            /** @description NFO that already said it. */
                             unchanged: number;
                             /** @description NFO edited since: left as they are. */
                             kept: number;
+                            /** @description NFO not on the disk yet. */
                             missing: number;
+                            /** @description To undo, when any was written. */
                             batchId: string | null;
+                        };
+                    };
+                };
+                /** @description Default Response */
+                202: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @enum {string} */
+                            purpose: "set" | "rename";
+                            /** @enum {string} */
+                            status: "running" | "done" | "failed";
+                            done: number;
+                            total: number;
+                            current: string | null;
+                            result: {
+                                /** @description A rename: the collection’s key under its new name. */
+                                key?: string;
+                                movies: number;
+                                /** @description NFO written again. */
+                                rewritten: number;
+                                /** @description NFO that already said it. */
+                                unchanged: number;
+                                /** @description NFO edited since: left as they are. */
+                                kept: number;
+                                /** @description NFO not on the disk yet. */
+                                missing: number;
+                                /** @description To undo, when any was written. */
+                                batchId: string | null;
+                            } | null;
+                            error: {
+                                code: string;
+                                params?: {
+                                    [key: string]: string | number;
+                                };
+                            } | null;
                         };
                     };
                 };
@@ -2495,6 +2812,110 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/libraries/{id}/collection/write": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The latest change of collection of a library
+         * @description How far the change started by `PUT /api/libraries/{id}/collection` or by a rename got, and what it came to. Kept in memory: a restart forgets it. `write` is `null` when none ran.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Default Response */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            write: {
+                                /** @enum {string} */
+                                purpose: "set" | "rename";
+                                /** @enum {string} */
+                                status: "running" | "done" | "failed";
+                                done: number;
+                                total: number;
+                                current: string | null;
+                                result: {
+                                    /** @description A rename: the collection’s key under its new name. */
+                                    key?: string;
+                                    movies: number;
+                                    /** @description NFO written again. */
+                                    rewritten: number;
+                                    /** @description NFO that already said it. */
+                                    unchanged: number;
+                                    /** @description NFO edited since: left as they are. */
+                                    kept: number;
+                                    /** @description NFO not on the disk yet. */
+                                    missing: number;
+                                    /** @description To undo, when any was written. */
+                                    batchId: string | null;
+                                } | null;
+                                error: {
+                                    code: string;
+                                    params?: {
+                                        [key: string]: string | number;
+                                    };
+                                } | null;
+                            } | null;
+                        };
+                    };
+                };
+                /** @description Default Response */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            error: {
+                                code: string;
+                                params?: {
+                                    [key: string]: string | number;
+                                };
+                            };
+                        };
+                    };
+                };
+                /** @description Default Response */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            error: {
+                                code: string;
+                                params?: {
+                                    [key: string]: string | number;
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/libraries": {
         parameters: {
             query?: never;
@@ -2543,6 +2964,15 @@ export interface paths {
                                 seasonFolder?: string;
                                 episodeFile?: string;
                             } | null;
+                            replace: {
+                                criteria: {
+                                    /** @enum {string} */
+                                    by: "resolution" | "hdr" | "codec" | "size";
+                                    /** @enum {string} */
+                                    prefer?: "av1" | "hevc" | "h264" | "larger" | "smaller";
+                                }[];
+                                keep?: boolean;
+                            } | null;
                             /** @enum {string|null} */
                             mode: "copy" | "hardlink" | "move" | null;
                             threshold: number | null;
@@ -2550,6 +2980,7 @@ export interface paths {
                             lastScan: {
                                 /** Format: uuid */
                                 jobId: string;
+                                leftOut: number;
                                 /** @enum {string} */
                                 status: "queued" | "running" | "done" | "failed" | "cancelled";
                             } | null;
@@ -2610,6 +3041,15 @@ export interface paths {
                             seasonFolder?: string;
                             episodeFile?: string;
                         };
+                        replace?: {
+                            criteria: {
+                                /** @enum {string} */
+                                by: "resolution" | "hdr" | "codec" | "size";
+                                /** @enum {string} */
+                                prefer?: "av1" | "hevc" | "h264" | "larger" | "smaller";
+                            }[];
+                            keep?: boolean;
+                        };
                         /** @enum {string} */
                         mode?: "copy" | "hardlink" | "move";
                         threshold?: number;
@@ -2646,6 +3086,15 @@ export interface paths {
                                 seasonFolder?: string;
                                 episodeFile?: string;
                             } | null;
+                            replace: {
+                                criteria: {
+                                    /** @enum {string} */
+                                    by: "resolution" | "hdr" | "codec" | "size";
+                                    /** @enum {string} */
+                                    prefer?: "av1" | "hevc" | "h264" | "larger" | "smaller";
+                                }[];
+                                keep?: boolean;
+                            } | null;
                             /** @enum {string|null} */
                             mode: "copy" | "hardlink" | "move" | null;
                             threshold: number | null;
@@ -2653,6 +3102,7 @@ export interface paths {
                             lastScan: {
                                 /** Format: uuid */
                                 jobId: string;
+                                leftOut: number;
                                 /** @enum {string} */
                                 status: "queued" | "running" | "done" | "failed" | "cancelled";
                             } | null;
@@ -2933,7 +3383,7 @@ export interface paths {
         head?: never;
         /**
          * Change a library
-         * @description Only what is sent changes; `null` removes `naming`, `metadata`, `mode`, `threshold` or `into`; the type never changes. The id never changes. Same validation as `POST /api/libraries`. Files already planned keep the settings they were planned with; the next scan uses the new ones.
+         * @description Only what is sent changes; `null` removes `naming`, `metadata`, `mode`, `threshold`, `replace` or `into`; the type never changes. The id never changes. Same validation as `POST /api/libraries`. Files already planned keep the settings they were planned with; the next scan uses the new ones.
          */
         patch: {
             parameters: {
@@ -2966,6 +3416,15 @@ export interface paths {
                             seriesFolder?: string;
                             seasonFolder?: string;
                             episodeFile?: string;
+                        } | null;
+                        replace?: {
+                            criteria: {
+                                /** @enum {string} */
+                                by: "resolution" | "hdr" | "codec" | "size";
+                                /** @enum {string} */
+                                prefer?: "av1" | "hevc" | "h264" | "larger" | "smaller";
+                            }[];
+                            keep?: boolean;
                         } | null;
                         /** @enum {string|null} */
                         mode?: "copy" | "hardlink" | "move" | null;
@@ -3003,6 +3462,15 @@ export interface paths {
                                 seasonFolder?: string;
                                 episodeFile?: string;
                             } | null;
+                            replace: {
+                                criteria: {
+                                    /** @enum {string} */
+                                    by: "resolution" | "hdr" | "codec" | "size";
+                                    /** @enum {string} */
+                                    prefer?: "av1" | "hevc" | "h264" | "larger" | "smaller";
+                                }[];
+                                keep?: boolean;
+                            } | null;
                             /** @enum {string|null} */
                             mode: "copy" | "hardlink" | "move" | null;
                             threshold: number | null;
@@ -3010,6 +3478,7 @@ export interface paths {
                             lastScan: {
                                 /** Format: uuid */
                                 jobId: string;
+                                leftOut: number;
                                 /** @enum {string} */
                                 status: "queued" | "running" | "done" | "failed" | "cancelled";
                             } | null;
@@ -3135,6 +3604,14 @@ export interface paths {
                             /** Format: uuid */
                             id: string;
                             path: string;
+                            leftOut: {
+                                /** @description Path from the scanned folder. */
+                                file: string;
+                                /** @description Bytes. */
+                                size: number;
+                                /** @description Bytes of the largest video beside it. */
+                                largest: number;
+                            }[];
                             libraryId: string | null;
                             /** @enum {string} */
                             status: "queued" | "running" | "done" | "failed" | "cancelled";
@@ -3157,6 +3634,8 @@ export interface paths {
                                 /** @enum {string} */
                                 status: "queued" | "running" | "done" | "failed";
                                 progress?: {
+                                    /** @enum {string} */
+                                    phase: "files" | "library";
                                     done: number;
                                     total: number;
                                     current: string | null;
@@ -3196,6 +3675,8 @@ export interface paths {
                                 idleSeconds: number;
                             } | null;
                             transfer?: {
+                                /** @enum {string} */
+                                phase: "files" | "library";
                                 done: number;
                                 total: number;
                                 current: string | null;
@@ -3330,6 +3811,14 @@ export interface paths {
                             /** Format: uuid */
                             id: string;
                             path: string;
+                            leftOut: {
+                                /** @description Path from the scanned folder. */
+                                file: string;
+                                /** @description Bytes. */
+                                size: number;
+                                /** @description Bytes of the largest video beside it. */
+                                largest: number;
+                            }[];
                             libraryId: string | null;
                             /** @enum {string} */
                             status: "queued" | "running" | "done" | "failed" | "cancelled";
@@ -3352,6 +3841,8 @@ export interface paths {
                                 /** @enum {string} */
                                 status: "queued" | "running" | "done" | "failed";
                                 progress?: {
+                                    /** @enum {string} */
+                                    phase: "files" | "library";
                                     done: number;
                                     total: number;
                                     current: string | null;
@@ -3391,6 +3882,8 @@ export interface paths {
                                 idleSeconds: number;
                             } | null;
                             transfer?: {
+                                /** @enum {string} */
+                                phase: "files" | "library";
                                 done: number;
                                 total: number;
                                 current: string | null;
@@ -3552,12 +4045,16 @@ export interface paths {
                                     idleSeconds: number;
                                 } | null;
                                 transfer: {
+                                    /** @enum {string} */
+                                    phase: "files" | "library";
                                     done: number;
                                     total: number;
                                     current: string | null;
                                 } | null;
                             } | null;
                             transfer: {
+                                /** @enum {string} */
+                                phase: "files" | "library";
                                 done: number;
                                 total: number;
                                 current: string | null;
@@ -3736,7 +4233,7 @@ export interface paths {
         };
         /**
          * The page of one item of a library
-         * @description The item as the list gives it, plus what the provider knows of the work (summary, runtime in minutes, genres, `posterPath` and `backdropPath` for `GET /api/images`) and what `ffprobe` reads of the file (`file`: codec, audio, size in bytes). Both are best effort: with no TMDB answer or no `ffprobe`, the fields are empty and the page still works. The file is read now unless the snapshot already has it up to date.
+         * @description The item as the list gives it, plus what the provider knows of the work (summary, runtime in minutes, genres, `posterPath` and `backdropPath` for `GET /api/images`). Best effort: with no TMDB answer the fields are empty and the page still works. What lies on the disk (the files, `ffprobe`, subtitles, images, NFO) is read apart, by `.../files` and `.../presence`.
          */
         get: {
             parameters: {
@@ -3838,12 +4335,81 @@ export interface paths {
                             posterPath: string | null;
                             backdropPath: string | null;
                             logoPath: string | null;
-                            /** @description Which images the profile writes are on the disk (`poster`, `fanart`, `logo`), `null` when they cannot be changed from here: the profile writes none, or the work has no folder of its own. `GET .../images` can be asked only when this is not `null`. */
-                            images: {
-                                poster: boolean;
-                                fanart: boolean;
-                                logo: boolean;
-                            } | null;
+                        };
+                    };
+                };
+                /** @description Default Response */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            error: {
+                                code: string;
+                                params?: {
+                                    [key: string]: string | number;
+                                };
+                            };
+                        };
+                    };
+                };
+                /** @description Default Response */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            error: {
+                                code: string;
+                                params?: {
+                                    [key: string]: string | number;
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/libraries/{id}/items/{itemId}/files": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The files of an item, as ffprobe reads them, with their subtitles
+         * @description The files of the movie (this one alone for anything else), each with what `ffprobe` reads of it (`file`: codec, audio, size in bytes; read now unless the snapshot has it up to date) and the subtitle files lying beside it now. Read apart from the page of the item, which must not wait for the disk or for a probe: the page asks when it is shown, and drops the answer if the user moved on. Best effort: with no `ffprobe`, `file` is empty.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                    itemId: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Default Response */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
                             file: {
                                 video: string | null;
                                 audio: string | null;
@@ -3889,6 +4455,87 @@ export interface paths {
                                     unreadable: string | null;
                                 } | null;
                             }[];
+                        };
+                    };
+                };
+                /** @description Default Response */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            error: {
+                                code: string;
+                                params?: {
+                                    [key: string]: string | number;
+                                };
+                            };
+                        };
+                    };
+                };
+                /** @description Default Response */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            error: {
+                                code: string;
+                                params?: {
+                                    [key: string]: string | number;
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/libraries/{id}/items/{itemId}/presence": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Which images and NFO of an item are on the disk
+         * @description Read apart from the page of the item, which must not wait for the disk: the page asks when it is shown, and drops the answer if the user moved on. `images` says which of the poster, fanart and logo are in place (`null` when they cannot be changed from here); `nfoFiles` the NFO the profile wants and whether each is there.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                    itemId: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Default Response */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @description Which images the profile writes are on the disk (`poster`, `fanart`, `logo`), `null` when they cannot be changed from here: the profile writes none, or the work has no folder of its own. `GET .../images` can be asked only when this is not `null`. */
+                            images: {
+                                poster: boolean;
+                                fanart: boolean;
+                                logo: boolean;
+                            } | null;
                             /** @description The NFO the profile wants for this item, checked on the disk now: the shared `movie.nfo` of a movie, the `<file>.nfo` of an episode. Empty when it writes none. */
                             nfoFiles: {
                                 path: string;
@@ -3949,7 +4596,7 @@ export interface paths {
         get?: never;
         /**
          * Change the collection of movies and write their NFO again
-         * @description The owner’s choice for each movie: `tmdb` (the one TMDB names, the default: it clears any override), `none`, or `custom` with a `name`. The choice is kept apart from TMDB’s record, so a refresh does not overwrite it. Only the `<set>` of the NFO changes, and nothing moves: the NFO is generated again as a whole, so one that was edited since is left as it is (`kept`). The batch can be undone from the history. 409 `library.no-collections` for a library that writes no NFO.
+         * @description The owner’s choice for each movie: `tmdb` (the one TMDB names, the default: it clears any override), `none`, or `custom` with a `name`. The choice is kept apart from TMDB’s record, so a refresh does not overwrite it. Only the `<set>` of the NFO changes, and nothing moves: the NFO is generated again as a whole, so one that was edited since is left as it is (`kept`). The batch can be undone from the history. Answers 202 at once: the change reads each movie and writes each NFO, so `GET /api/libraries/{id}/collection/write` follows it. 409 `library.no-collections` for a library that writes no NFO, 409 `collection.write-in-progress`, 409 `collection.write-busy` (an undo, a tidy-up or a run of IMDb ratings is rewriting files).
          */
         put: {
             parameters: {
@@ -3973,23 +4620,40 @@ export interface paths {
             };
             responses: {
                 /** @description Default Response */
-                200: {
+                202: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
                         "application/json": {
-                            movies: number;
-                            /** @description NFO written again. */
-                            rewritten: number;
-                            /** @description NFO that already said it. */
-                            unchanged: number;
-                            /** @description NFO edited since: left as they are. */
-                            kept: number;
-                            /** @description NFO not on the disk yet. */
-                            missing: number;
-                            /** @description To undo, when any was written. */
-                            batchId: string | null;
+                            /** @enum {string} */
+                            purpose: "set" | "rename";
+                            /** @enum {string} */
+                            status: "running" | "done" | "failed";
+                            done: number;
+                            total: number;
+                            current: string | null;
+                            result: {
+                                /** @description A rename: the collection’s key under its new name. */
+                                key?: string;
+                                movies: number;
+                                /** @description NFO written again. */
+                                rewritten: number;
+                                /** @description NFO that already said it. */
+                                unchanged: number;
+                                /** @description NFO edited since: left as they are. */
+                                kept: number;
+                                /** @description NFO not on the disk yet. */
+                                missing: number;
+                                /** @description To undo, when any was written. */
+                                batchId: string | null;
+                            } | null;
+                            error: {
+                                code: string;
+                                params?: {
+                                    [key: string]: string | number;
+                                };
+                            } | null;
                         };
                     };
                 };
@@ -4093,7 +4757,7 @@ export interface paths {
         put?: never;
         /**
          * Add IMDb’s rating to the NFO of one movie or show
-         * @description Adds IMDb’s rating to the NFO of the work, in the file as it is (the IMDb id is the one the NFO names, TMDB is not asked), on the same terms as a collection change: only an NFO Kinoshelf wrote and nobody edited since (`kept` otherwise), the old one set aside, the batch undoable from the history. An NFO that already has the rating (`already`) or whose work the downloaded file does not know (`noRating`) is left alone. 409 `imdb.not-enabled` / `imdb.not-downloaded` while the setting is off or the file is not there yet.
+         * @description Adds IMDb’s rating to the NFO of the work, in the file as it is (the IMDb id is the one the NFO names, TMDB is not asked), on the same terms as a collection change: only an NFO Kinoshelf wrote and nobody edited since (`kept` otherwise), the old one set aside, the batch undoable from the history. An NFO that already has the rating (`already`) or whose work the downloaded file does not know (`noRating`) is left alone. 409 `imdb.not-enabled` / `imdb.not-downloaded` while the setting is off or the file is not there yet, and 409 `maintenance.imdb-nfo-busy` while a scan, a transfer, a tidy-up or an undo runs.
          */
         post: {
             parameters: {
@@ -4125,6 +4789,225 @@ export interface paths {
                             kept: number;
                             missing: number;
                             batchId: string | null;
+                        };
+                    };
+                };
+                /** @description Default Response */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            error: {
+                                code: string;
+                                params?: {
+                                    [key: string]: string | number;
+                                };
+                            };
+                        };
+                    };
+                };
+                /** @description Default Response */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            error: {
+                                code: string;
+                                params?: {
+                                    [key: string]: string | number;
+                                };
+                            };
+                        };
+                    };
+                };
+                /** @description Default Response */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            error: {
+                                code: string;
+                                params?: {
+                                    [key: string]: string | number;
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/libraries/{id}/nfo-regenerate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The latest regeneration of the NFO of a library
+         * @description How far the run started by `POST /api/libraries/{id}/nfo-regenerate` got, and what it came to. Kept in memory: a restart forgets it. `regeneration` is `null` when none ran.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Default Response */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            regeneration: {
+                                dryRun: boolean;
+                                tmdbIds: number[] | null;
+                                /** @enum {string} */
+                                status: "running" | "done" | "failed";
+                                /** @description Works handled. */
+                                done: number;
+                                /** @description Works to handle. */
+                                total: number;
+                                current: string | null;
+                                result: {
+                                    works: number;
+                                    dryRun: boolean;
+                                    /** @description NFO written again (would be, on a dry run). */
+                                    rewritten: number;
+                                    /** @description NFO that already say what TMDB gives. */
+                                    unchanged: number;
+                                    /** @description NFO Kinoshelf did not write or that were edited since: left as they are. */
+                                    kept: number;
+                                    /** @description NFO not on the disk yet. */
+                                    missing: number;
+                                    /** @description Works TMDB does not know any more. */
+                                    unknown: number;
+                                    /** @description To undo, when any was written. */
+                                    batchId: string | null;
+                                } | null;
+                                error: {
+                                    code: string;
+                                    params: {
+                                        [key: string]: unknown;
+                                    };
+                                } | null;
+                            } | null;
+                        };
+                    };
+                };
+                /** @description Default Response */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            error: {
+                                code: string;
+                                params?: {
+                                    [key: string]: string | number;
+                                };
+                            };
+                        };
+                    };
+                };
+                /** @description Default Response */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            error: {
+                                code: string;
+                                params?: {
+                                    [key: string]: string | number;
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+        put?: never;
+        /**
+         * Write the NFO of a library, or of some works, again
+         * @description Generates the NFO again from what TMDB says today, so what was added since they were written (a rating, tags, a certification, a change of language) reaches them. A movie’s NFO in each folder it sits in, a show’s `tvshow.nfo` and the NFO of each of its videos are written together. Only an NFO Kinoshelf wrote and nobody edited since is replaced (`kept` otherwise: by hand, or by a player); the old one goes to `replaced/` and the batch can be undone from the history. `dryRun` reads everything and writes nothing: its result counts what would be rewritten. `tmdbIds` narrows it to some works. Answers 202 at once, `GET /api/libraries/{id}/nfo-regenerate` follows it. 409 `library.no-nfo`, `nfo.regenerate-in-progress`, `nfo.regenerate-busy`.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": {
+                        dryRun?: boolean;
+                        tmdbIds?: number[];
+                    };
+                };
+            };
+            responses: {
+                /** @description Default Response */
+                202: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            dryRun: boolean;
+                            tmdbIds: number[] | null;
+                            /** @enum {string} */
+                            status: "running" | "done" | "failed";
+                            /** @description Works handled. */
+                            done: number;
+                            /** @description Works to handle. */
+                            total: number;
+                            current: string | null;
+                            result: {
+                                works: number;
+                                dryRun: boolean;
+                                /** @description NFO written again (would be, on a dry run). */
+                                rewritten: number;
+                                /** @description NFO that already say what TMDB gives. */
+                                unchanged: number;
+                                /** @description NFO Kinoshelf did not write or that were edited since: left as they are. */
+                                kept: number;
+                                /** @description NFO not on the disk yet. */
+                                missing: number;
+                                /** @description Works TMDB does not know any more. */
+                                unknown: number;
+                                /** @description To undo, when any was written. */
+                                batchId: string | null;
+                            } | null;
+                            error: {
+                                code: string;
+                                params: {
+                                    [key: string]: unknown;
+                                };
+                            } | null;
                         };
                     };
                 };
@@ -4371,12 +5254,6 @@ export interface paths {
                             posterPath: string | null;
                             backdropPath: string | null;
                             logoPath: string | null;
-                            /** @description Which images the profile writes are on the disk (`poster`, `fanart`, `logo`), `null` when they cannot be changed from here: the profile writes none, or the work has no folder of its own. `GET .../images` can be asked only when this is not `null`. */
-                            images: {
-                                poster: boolean;
-                                fanart: boolean;
-                                logo: boolean;
-                            } | null;
                             /** @description The provider’s wording. */
                             status: string | null;
                             determined: boolean;
@@ -4523,6 +5400,103 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/libraries/{id}/shows/{tmdbId}/presence": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Which images of a show are on the disk
+         * @description Read apart from the page of the show, which must not wait for the disk: the page asks when it is shown, and drops the answer if the user moved on. `images` says which of the poster, fanart and logo are in place (`null` when they cannot be changed from here).
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                    tmdbId: number;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Default Response */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @description Which images the profile writes are on the disk (`poster`, `fanart`, `logo`), `null` when they cannot be changed from here: the profile writes none, or the work has no folder of its own. `GET .../images` can be asked only when this is not `null`. */
+                            images: {
+                                poster: boolean;
+                                fanart: boolean;
+                                logo: boolean;
+                            } | null;
+                        };
+                    };
+                };
+                /** @description Default Response */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            error: {
+                                code: string;
+                                params?: {
+                                    [key: string]: string | number;
+                                };
+                            };
+                        };
+                    };
+                };
+                /** @description Default Response */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            error: {
+                                code: string;
+                                params?: {
+                                    [key: string]: string | number;
+                                };
+                            };
+                        };
+                    };
+                };
+                /** @description Default Response */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            error: {
+                                code: string;
+                                params?: {
+                                    [key: string]: string | number;
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/libraries/{id}/shows/{tmdbId}/seasons/{season}/versions/accepted": {
         parameters: {
             query?: never;
@@ -4596,7 +5570,142 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get?: never;
+        /**
+         * Follow the latest Organize, Complete or version rename of a library
+         * @description The task `POST /api/libraries/{id}/execute` started: `status`, how far it got (`done` of `total` files planned again, `current` the last), then the `report` of a `dryRun` or the `executions` queued, with the `skipped` items, or the `error`. In memory: a restart forgets it; `null` when none ran since. Announced by the `progress` event.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Default Response */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            task: {
+                                /** @enum {string} */
+                                status: "running" | "done" | "failed";
+                                dryRun: boolean;
+                                done: number;
+                                total: number;
+                                current: string | null;
+                                report: {
+                                    batchId: string;
+                                    dryRun: boolean;
+                                    items: {
+                                        entryId: string;
+                                        /** @description Subtitles of the release’s `Subs` folder that stay where they are: `language-unknown` (the name names no language) or `language-taken` (another file already gives that language). Only a dry run of a file that has some lists them. */
+                                        leftBehind?: {
+                                            path: string;
+                                            /** @enum {string} */
+                                            reason: "language-unknown" | "language-taken";
+                                        }[];
+                                        results: {
+                                            /** @enum {string} */
+                                            type: "transfer" | "write-file" | "download";
+                                            role: string | null;
+                                            mode: string | null;
+                                            source: string | null;
+                                            destination: string;
+                                            /** @enum {string} */
+                                            status: "done" | "failed" | "skipped";
+                                            error: {
+                                                code: string;
+                                                params?: {
+                                                    [key: string]: string | number;
+                                                };
+                                            } | null;
+                                        }[];
+                                    }[];
+                                } | null;
+                                executions: {
+                                    /** Format: uuid */
+                                    id: string;
+                                    /** Format: uuid */
+                                    jobId: string;
+                                    /** @enum {string} */
+                                    status: "queued" | "running" | "done" | "failed";
+                                    progress?: {
+                                        /** @enum {string} */
+                                        phase: "files" | "library";
+                                        done: number;
+                                        total: number;
+                                        current: string | null;
+                                    } | null;
+                                    /** Format: date-time */
+                                    createdAt: string;
+                                    /** Format: date-time */
+                                    startedAt: string | null;
+                                    /** Format: date-time */
+                                    finishedAt: string | null;
+                                    batchId: string | null;
+                                    summary: {
+                                        done: number;
+                                        failed: number;
+                                    } | null;
+                                    error: {
+                                        code: string;
+                                        params?: {
+                                            [key: string]: string | number;
+                                        };
+                                    } | null;
+                                }[] | null;
+                                /** @description Items of the selection with nothing to do now (already done, a file that is gone, a conflict). */
+                                skipped: string[];
+                                error: {
+                                    code: string;
+                                    params?: {
+                                        [key: string]: string | number;
+                                    };
+                                } | null;
+                            } | null;
+                        };
+                    };
+                };
+                /** @description Default Response */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            error: {
+                                code: string;
+                                params?: {
+                                    [key: string]: string | number;
+                                };
+                            };
+                        };
+                    };
+                };
+                /** @description Default Response */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            error: {
+                                code: string;
+                                params?: {
+                                    [key: string]: string | number;
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
         put?: never;
         /**
          * Rename or complete a selection of the items of a library
@@ -4623,51 +5732,47 @@ export interface paths {
             };
             responses: {
                 /** @description Default Response */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": {
-                            batchId: string;
-                            dryRun: boolean;
-                            items: {
-                                entryId: string;
-                                /** @description Subtitles of the release’s `Subs` folder that stay where they are: `language-unknown` (the name names no language) or `language-taken` (another file already gives that language). Only a dry run of a file that has some lists them. */
-                                leftBehind?: {
-                                    path: string;
-                                    /** @enum {string} */
-                                    reason: "language-unknown" | "language-taken";
-                                }[];
-                                results: {
-                                    /** @enum {string} */
-                                    type: "transfer" | "write-file" | "download";
-                                    role: string | null;
-                                    mode: string | null;
-                                    source: string | null;
-                                    destination: string;
-                                    /** @enum {string} */
-                                    status: "done" | "failed" | "skipped";
-                                    error: {
-                                        code: string;
-                                        params?: {
-                                            [key: string]: string | number;
-                                        };
-                                    } | null;
-                                }[];
-                            }[];
-                            /** @description Items of the selection with nothing to do (already done, or not scanned). */
-                            skipped: string[];
-                        };
-                    };
-                };
-                /** @description Default Response */
                 202: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
                         "application/json": {
+                            /** @enum {string} */
+                            status: "running" | "done" | "failed";
+                            dryRun: boolean;
+                            done: number;
+                            total: number;
+                            current: string | null;
+                            report: {
+                                batchId: string;
+                                dryRun: boolean;
+                                items: {
+                                    entryId: string;
+                                    /** @description Subtitles of the release’s `Subs` folder that stay where they are: `language-unknown` (the name names no language) or `language-taken` (another file already gives that language). Only a dry run of a file that has some lists them. */
+                                    leftBehind?: {
+                                        path: string;
+                                        /** @enum {string} */
+                                        reason: "language-unknown" | "language-taken";
+                                    }[];
+                                    results: {
+                                        /** @enum {string} */
+                                        type: "transfer" | "write-file" | "download";
+                                        role: string | null;
+                                        mode: string | null;
+                                        source: string | null;
+                                        destination: string;
+                                        /** @enum {string} */
+                                        status: "done" | "failed" | "skipped";
+                                        error: {
+                                            code: string;
+                                            params?: {
+                                                [key: string]: string | number;
+                                            };
+                                        } | null;
+                                    }[];
+                                }[];
+                            } | null;
                             executions: {
                                 /** Format: uuid */
                                 id: string;
@@ -4676,6 +5781,8 @@ export interface paths {
                                 /** @enum {string} */
                                 status: "queued" | "running" | "done" | "failed";
                                 progress?: {
+                                    /** @enum {string} */
+                                    phase: "files" | "library";
                                     done: number;
                                     total: number;
                                     current: string | null;
@@ -4697,9 +5804,15 @@ export interface paths {
                                         [key: string]: string | number;
                                     };
                                 } | null;
-                            }[];
-                            /** @description Items of the selection with nothing to do (already done, or not scanned). */
+                            }[] | null;
+                            /** @description Items of the selection with nothing to do now (already done, a file that is gone, a conflict). */
                             skipped: string[];
+                            error: {
+                                code: string;
+                                params?: {
+                                    [key: string]: string | number;
+                                };
+                            } | null;
                         };
                     };
                 };
@@ -6455,7 +7568,7 @@ export interface paths {
         put?: never;
         /**
          * Look at the watched folders now
-         * @description Submits what is there without waiting for it to settle: whoever asks knows it is complete. A file still carrying a download suffix (`.part`, `.!qB`) is left alone. With `all`, starts over: every file is analysed again, except those a job is working on or that already wait in the arrivals (the libraries were emptied, say). Arrival folders that are not watched are looked at too. 409 `watch.not-configured` when there is no arrival folder nor watched library.
+         * @description Submits what is there without waiting for it to settle: whoever asks knows it is complete. A file still carrying a download suffix (`.part`, `.!qB`) is left alone. With `all`, starts over: every file is analysed again, except those a job is working on or that already wait in the arrivals (the libraries were emptied, say), and the waiting files that are no longer on the disk are set aside, in the background. Arrival folders that are not watched are looked at too; `source`, the id of an arrival folder, looks at that one alone. 409 `watch.not-configured` when there is no arrival folder nor watched library.
          */
         post: {
             parameters: {
@@ -6468,6 +7581,7 @@ export interface paths {
                 content: {
                     "application/json": {
                         all?: boolean;
+                        source?: string;
                     } | null;
                 };
             };
@@ -7804,7 +8918,7 @@ export interface paths {
                                  * @description `reading` while the library is being read: no total is known yet.
                                  * @enum {unknown}
                                  */
-                                phase: "reading" | "folders" | "files" | "subtitles";
+                                phase: "reading" | "folders" | "files" | "subtitles" | "metadata";
                                 done: number;
                                 total: number;
                                 current: string | null;
@@ -7885,6 +8999,26 @@ export interface paths {
                                         reason: "language-unknown" | "language-taken";
                                     }[];
                                 } | null;
+                                metadata: {
+                                    /** @description The batch of the History to undo, `null` when nothing was moved. */
+                                    batch: string | null;
+                                    items: {
+                                        path: string;
+                                        /** @enum {unknown} */
+                                        status: "would-remove" | "removed" | "skipped" | "failed";
+                                        /**
+                                         * @description `changed`: edited since Kinoshelf wrote it, so it stays.
+                                         * @enum {unknown}
+                                         */
+                                        reason?: "changed" | "gone";
+                                        error?: {
+                                            code: string;
+                                            params?: {
+                                                [key: string]: string | number;
+                                            };
+                                        };
+                                    }[];
+                                } | null;
                                 error: {
                                     code: string;
                                     params?: {
@@ -7916,7 +9050,7 @@ export interface paths {
         put?: never;
         /**
          * Start tidying a library
-         * @description Starts a task and answers 202 at once, `GET /api/maintenance/tidy` tells how it goes. `dryRun` only reports what it would do (the folders holding no video, taken out once a sibling with a video is the same work; in a movie library the metadata named after the video, renamed to Kinoshelf’s names or set aside when those exist). Otherwise `folders` takes the folders out, `files` handles the metadata, `nfo` adding the `<video>.nfo` files, `subtitles` (off by default) brings the subtitles of a `Subs` folder next to their video, named by language (what stays, and why, is in `subtitles.left`). Nothing is deleted: every file is kept in the config folder, and each action is a batch of the History that `POST /api/batches/{id}/undo` reverts. 409 `library.scan-in-progress` while a scan of the library is queued or running, 409 `maintenance.in-progress` while a tidy-up of it runs.
+         * @description Starts a task and answers 202 at once, `GET /api/maintenance/tidy` tells how it goes. `dryRun` only reports what it would do (the folders holding no video, taken out once a sibling with a video is the same work; in a movie library the metadata named after the video, renamed to Kinoshelf’s names or set aside when those exist). Otherwise `folders` takes the folders out, `files` handles the metadata, `nfo` adding the `<video>.nfo` files, `subtitles` (off by default) brings the subtitles of a `Subs` folder next to their video, named by language (what stays, and why, is in `subtitles.left`), and `metadata` (off by default, for a library that writes none) takes aside the NFO and images Kinoshelf wrote and nobody edited since (what stays is in `metadata.items`). Nothing is deleted: every file is kept in the config folder, and each action is a batch of the History that `POST /api/batches/{id}/undo` reverts. 409 `library.scan-in-progress` while a scan of the library is queued or running, 409 `maintenance.in-progress` while a tidy-up of it runs, 409 `maintenance.metadata-still-written` for `metadata` when the library still writes them.
          */
         post: {
             parameters: {
@@ -7935,6 +9069,8 @@ export interface paths {
                         files?: boolean;
                         /** @default false */
                         subtitles?: boolean;
+                        /** @default false */
+                        metadata?: boolean;
                         /** @default false */
                         nfo?: boolean;
                         /** @default false */
@@ -7958,7 +9094,7 @@ export interface paths {
                              * @description `reading` while the library is being read: no total is known yet.
                              * @enum {unknown}
                              */
-                            phase: "reading" | "folders" | "files" | "subtitles";
+                            phase: "reading" | "folders" | "files" | "subtitles" | "metadata";
                             done: number;
                             total: number;
                             current: string | null;
@@ -8037,6 +9173,26 @@ export interface paths {
                                     path: string;
                                     /** @enum {unknown} */
                                     reason: "language-unknown" | "language-taken";
+                                }[];
+                            } | null;
+                            metadata: {
+                                /** @description The batch of the History to undo, `null` when nothing was moved. */
+                                batch: string | null;
+                                items: {
+                                    path: string;
+                                    /** @enum {unknown} */
+                                    status: "would-remove" | "removed" | "skipped" | "failed";
+                                    /**
+                                     * @description `changed`: edited since Kinoshelf wrote it, so it stays.
+                                     * @enum {unknown}
+                                     */
+                                    reason?: "changed" | "gone";
+                                    error?: {
+                                        code: string;
+                                        params?: {
+                                            [key: string]: string | number;
+                                        };
+                                    };
                                 }[];
                             } | null;
                             error: {
@@ -8208,18 +9364,19 @@ export interface paths {
         };
         /**
          * The last lines of the server's log
-         * @description Read from memory (the last few thousand lines), newest first. Keys, tokens and webhook addresses are wiped before a line is kept. `after` is the `seq` of the newest line a client shows: `newer` then counts the matching lines it does not show yet.
+         * @description Read from memory (the last few thousand lines), newest first. Keys, tokens and webhook addresses are wiped before a line is kept. `after` is the `seq` of the newest line a client shows: `newer` then counts the matching lines it does not show yet. `before` is the `seq` of the oldest line a client shows: the page returned ends just before it.
          */
         get: {
             parameters: {
                 query?: {
                     /** @description This level and above. */
                     level?: "debug" | "info" | "warn" | "error";
-                    component?: "server" | "http" | "scan" | "transfer" | "watcher" | "tmdb" | "notify" | "collections" | "maintenance";
+                    component?: "server" | "http" | "scan" | "transfer" | "watcher" | "tmdb" | "notify" | "collections" | "maintenance" | "auth";
                     q?: string;
                     minutes?: number;
                     limit?: number;
                     after?: number;
+                    before?: number;
                 };
                 header?: never;
                 path?: never;
@@ -8243,7 +9400,7 @@ export interface paths {
                                 /** @enum {unknown} */
                                 level: "debug" | "info" | "warn" | "error";
                                 /** @enum {unknown} */
-                                component: "server" | "http" | "scan" | "transfer" | "watcher" | "tmdb" | "notify" | "collections" | "maintenance";
+                                component: "server" | "http" | "scan" | "transfer" | "watcher" | "tmdb" | "notify" | "collections" | "maintenance" | "auth";
                                 message: string;
                                 /** @description The job the line is about, if any. */
                                 job: string | null;
@@ -8254,6 +9411,10 @@ export interface paths {
                             }[];
                             /** @description Matching lines newer than `after`; 0 without it. */
                             newer: number;
+                            /** @description Every matching line held, whatever `limit`. */
+                            total: number;
+                            /** @description Matching lines older than the oldest one returned. */
+                            older: number;
                             /** @description Lines held in memory. */
                             kept: number;
                             /**
@@ -8564,6 +9725,14 @@ export interface paths {
                             /** Format: uuid */
                             id: string;
                             path: string;
+                            leftOut: {
+                                /** @description Path from the scanned folder. */
+                                file: string;
+                                /** @description Bytes. */
+                                size: number;
+                                /** @description Bytes of the largest video beside it. */
+                                largest: number;
+                            }[];
                             libraryId: string | null;
                             /** @enum {string} */
                             status: "queued" | "running" | "done" | "failed" | "cancelled";
@@ -8586,6 +9755,8 @@ export interface paths {
                                 /** @enum {string} */
                                 status: "queued" | "running" | "done" | "failed";
                                 progress?: {
+                                    /** @enum {string} */
+                                    phase: "files" | "library";
                                     done: number;
                                     total: number;
                                     current: string | null;
@@ -8625,6 +9796,8 @@ export interface paths {
                                 idleSeconds: number;
                             } | null;
                             transfer?: {
+                                /** @enum {string} */
+                                phase: "files" | "library";
                                 done: number;
                                 total: number;
                                 current: string | null;
@@ -8747,6 +9920,14 @@ export interface paths {
                             /** Format: uuid */
                             id: string;
                             path: string;
+                            leftOut: {
+                                /** @description Path from the scanned folder. */
+                                file: string;
+                                /** @description Bytes. */
+                                size: number;
+                                /** @description Bytes of the largest video beside it. */
+                                largest: number;
+                            }[];
                             libraryId: string | null;
                             /** @enum {string} */
                             status: "queued" | "running" | "done" | "failed" | "cancelled";
@@ -8769,6 +9950,8 @@ export interface paths {
                                 /** @enum {string} */
                                 status: "queued" | "running" | "done" | "failed";
                                 progress?: {
+                                    /** @enum {string} */
+                                    phase: "files" | "library";
                                     done: number;
                                     total: number;
                                     current: string | null;
@@ -8808,6 +9991,8 @@ export interface paths {
                                 idleSeconds: number;
                             } | null;
                             transfer?: {
+                                /** @enum {string} */
+                                phase: "files" | "library";
                                 done: number;
                                 total: number;
                                 current: string | null;
@@ -8905,6 +10090,14 @@ export interface paths {
                             /** Format: uuid */
                             id: string;
                             path: string;
+                            leftOut: {
+                                /** @description Path from the scanned folder. */
+                                file: string;
+                                /** @description Bytes. */
+                                size: number;
+                                /** @description Bytes of the largest video beside it. */
+                                largest: number;
+                            }[];
                             libraryId: string | null;
                             /** @enum {string} */
                             status: "queued" | "running" | "done" | "failed" | "cancelled";
@@ -8927,6 +10120,8 @@ export interface paths {
                                 /** @enum {string} */
                                 status: "queued" | "running" | "done" | "failed";
                                 progress?: {
+                                    /** @enum {string} */
+                                    phase: "files" | "library";
                                     done: number;
                                     total: number;
                                     current: string | null;
@@ -8966,6 +10161,8 @@ export interface paths {
                                 idleSeconds: number;
                             } | null;
                             transfer?: {
+                                /** @enum {string} */
+                                phase: "files" | "library";
                                 done: number;
                                 total: number;
                                 current: string | null;
@@ -9052,11 +10249,12 @@ export interface paths {
         };
         /**
          * Files that wait for a destination or a choice
-         * @description What the arrival folders (and paths sent by hand) hold that waits for a human: `review` (candidates to choose from, a conflict, a failed transfer, or a work the library holds in another version), `unrecognized`, `present` (already in the destination library: the same file or one of the same size; `duplicate` says which) and `ready` (matched with confidence, but the analysis did not transfer it: `apply` is off; `POST /api/plans/{id}/execute` starts it). Each file says where it would go (`destination`) and the libraries it could go to instead. `total` counts every file of the filter, for the badge of the navigation, and `counts` every state; `limit` and `offset` count releases.
+         * @description What the arrival folders (and paths sent by hand) hold that waits for a human: `review` (candidates to choose from, a conflict, a failed transfer, or a work the library holds in another version), `unrecognized`, `present` (already in the destination library: the same file or one of the same size; `duplicate` says which) and `ready` (matched with confidence, but the analysis did not transfer it: `apply` is off; `POST /api/plans/{id}/execute` starts it). Each file says where it would go (`destination`) and the libraries it could go to instead. `total` counts every file of the filter, for the badge of the navigation, and `counts` every state; `limit` and `offset` count releases. `source` (the id of an arrival folder) lists that folder alone, `total` and `counts` included; an id that is not an arrival folder lists nothing.
          */
         get: {
             parameters: {
                 query?: {
+                    source?: string;
                     state?: "ready" | "review" | "unrecognized" | "present";
                     limit?: number;
                     offset?: number;
@@ -9119,6 +10317,9 @@ export interface paths {
                                 destinationOptions: {
                                     id: string;
                                     name: string;
+                                    /** @enum {string} */
+                                    type: "movie" | "series";
+                                    anime: boolean;
                                 }[];
                                 reason: string | null;
                                 candidates: {
@@ -9184,6 +10385,10 @@ export interface paths {
                                      * @enum {string|null}
                                      */
                                     forced: "asked" | "confirmed" | null;
+                                    /** @description Its transfer takes the place of that file, by the library criteria. */
+                                    replaces: boolean;
+                                    /** @description `false`, with `replaces`: that video is deleted for good. */
+                                    replacedIsKept: boolean;
                                 } | null;
                                 presentEpisodes: {
                                     file: string;
@@ -9277,6 +10482,9 @@ export interface paths {
                             destinationOptions: {
                                 id: string;
                                 name: string;
+                                /** @enum {string} */
+                                type: "movie" | "series";
+                                anime: boolean;
                             }[];
                             reason: string | null;
                             candidates: {
@@ -9342,6 +10550,10 @@ export interface paths {
                                  * @enum {string|null}
                                  */
                                 forced: "asked" | "confirmed" | null;
+                                /** @description Its transfer takes the place of that file, by the library criteria. */
+                                replaces: boolean;
+                                /** @description `false`, with `replaces`: that video is deleted for good. */
+                                replacedIsKept: boolean;
                             } | null;
                             presentEpisodes: {
                                 file: string;
@@ -9527,6 +10739,8 @@ export interface paths {
                         "application/json": {
                             /** @enum {string} */
                             status: "running" | "done" | "failed";
+                            /** @enum {string} */
+                            phase?: "metadata" | "files" | "saving";
                             done?: number;
                             total?: number;
                             current?: string | null;
@@ -10153,7 +11367,7 @@ export interface paths {
         put?: never;
         /**
          * Set many files aside at once
-         * @description Either `ids` (files, each with the rest of its release) or `state` (every file of that Arrivals state, the ones the page has not loaded included): both or neither is a 422. Files a transfer waiting or running holds are left alone and counted in `held`. One write, one `arrivals` event.
+         * @description Either `ids` (files, each with the rest of its release) or `state` (every file of that Arrivals state, the ones the page has not loaded included, of one arrival folder when `source` is given): both or neither is a 422. Files a transfer waiting or running holds are left alone and counted in `held`. One write, one `arrivals` event.
          */
         post: {
             parameters: {
@@ -10168,6 +11382,7 @@ export interface paths {
                         ids?: string[];
                         /** @enum {string} */
                         state?: "ready" | "review" | "unrecognized" | "present";
+                        source?: string;
                     };
                 };
             };
@@ -10257,6 +11472,97 @@ export interface paths {
                         "application/json": {
                             ignored: number;
                             held: number;
+                        };
+                    };
+                };
+                /** @description Default Response */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            error: {
+                                code: string;
+                                params?: {
+                                    [key: string]: string | number;
+                                };
+                            };
+                        };
+                    };
+                };
+                /** @description Default Response */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            error: {
+                                code: string;
+                                params?: {
+                                    [key: string]: string | number;
+                                };
+                            };
+                        };
+                    };
+                };
+                /** @description Default Response */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            error: {
+                                code: string;
+                                params?: {
+                                    [key: string]: string | number;
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/entries/{id}/accept-episodes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Accept the episodes of a release that TMDB does not list
+         * @description The files of the release (and series) whose season and episode TMDB lacks: they are kept for the series, and the next scans match them as if TMDB listed them (a season TMDB lacks entirely is accepted whole). The warning goes; the file is still validated as usual. 409 `queue.no-unknown-episode` when no file of the release has one, `queue.entry-held` when a transfer holds one.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Default Response */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            accepted: number;
                         };
                     };
                 };
@@ -10503,6 +11809,8 @@ export interface paths {
                             /** @enum {string} */
                             status: "queued" | "running" | "done" | "failed";
                             progress?: {
+                                /** @enum {string} */
+                                phase: "files" | "library";
                                 done: number;
                                 total: number;
                                 current: string | null;
@@ -10592,14 +11900,17 @@ export interface paths {
         };
         /**
          * Batches and jobs in one list, newest first
-         * @description A batch is a line of its own (the CLI makes some too, without a job); a job is one only when it has no batch yet: still waiting, running, or failed. A job that finished and moved nothing is `routine`: left out unless `all` is set, and never deleted by that.
+         * @description A batch is a line of its own (the CLI makes some too, without a job); a job is one only when it has no batch yet: still waiting, running, or failed. A job that finished and moved nothing is `routine`: left out unless `type` is `analysis`, and never deleted by that. `type` keeps the batches of that type, or the jobs for `analysis`, `status` the lines in that state, `since` (included) and `until` (excluded) the lines made in a period.
          */
         get: {
             parameters: {
                 query?: {
                     limit?: number;
                     offset?: number;
-                    all?: boolean;
+                    type?: "transfer" | "metadata" | "nfo" | "images" | "tidy" | "analysis";
+                    status?: "queued" | "running" | "done" | "undone" | "failed" | "cancelled";
+                    since?: string;
+                    until?: string;
                 };
                 header?: never;
                 path?: never;
@@ -10638,6 +11949,18 @@ export interface paths {
                                 } | null;
                                 /** @description A job that finished and moved nothing: only listed with `all`, never deleted by it. */
                                 routine: boolean;
+                                /**
+                                 * @description What a batch mostly did, the first that applies: `tidy`, `transfer`, `nfo` (an NFO rewritten), `images` (an image replaced), `metadata` (files that were missing written). `analysis` for a job, `null` for a batch that failed before writing anything.
+                                 * @enum {string|null}
+                                 */
+                                type: "transfer" | "metadata" | "nfo" | "images" | "tidy" | "analysis" | null;
+                                /** @description How many operations of each sort a batch holds; `null` as `type` is. */
+                                content: {
+                                    transfers: number;
+                                    nfo: number;
+                                    images: number;
+                                    removed: number;
+                                } | null;
                             }[];
                         };
                     };
@@ -10867,7 +12190,7 @@ export interface paths {
         put?: never;
         /**
          * Start undoing a batch
-         * @description Starts a task and answers 202 at once (reverting a big batch on a share takes minutes): `GET /api/batches/{id}/undo` says how far it has got and gives the report. Any batch not undone yet can be, not only the last (a move goes back where it came from). Each file is checked as it is now: whatever a later batch moved on or took the place of is skipped and reported, never forced. `dryRun` only checks. 409 `batch.undo-in-progress` while a task of this batch runs, 409 `batch.already-undone`.
+         * @description Starts a task and answers 202 at once (reverting a big batch on a share takes minutes): `GET /api/batches/{id}/undo` says how far it has got and gives the report. Any batch not undone yet can be, not only the last (a move goes back where it came from). Each file is checked as it is now: whatever a later batch moved on or took the place of is skipped and reported, never forced. `dryRun` only checks. 409 `batch.undo-in-progress` while a task of this batch runs, 409 `batch.another-undo-running` while one of another batch does, 409 `batch.already-undone`, 409 `batch.maintenance-running` while a tidy-up or a rewrite of NFO runs, 409 `batch.execution-running` while the batch is still being written.
          */
         post: {
             parameters: {

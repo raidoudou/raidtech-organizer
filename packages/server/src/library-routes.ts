@@ -1,13 +1,11 @@
 import type { Artwork } from './artwork.js';
-import { existsSync } from 'node:fs';
-import { stat } from 'node:fs/promises';
-import { basename, dirname, extname, resolve } from 'node:path';
+import { access, stat } from 'node:fs/promises';
+import { basename, dirname, extname, isAbsolute, resolve } from 'node:path';
 import {
   errnoCode,
   buildProfile,
   expectedNfoPaths,
   libraryProfile,
-  nfoCoverage,
   KinoshelfError,
   findSubtitles,
   libraryId,
@@ -26,9 +24,13 @@ import {
 import type { FastifyInstance } from 'fastify';
 import { ApiError } from './api-error.js';
 import type { ImdbNfo } from './imdb-nfo.js';
+import type { NfoRegenerator, NfoTasks } from './nfo-regenerate.js';
 import { hasCollections, type CollectionEditor, type CollectionStore } from './collections.js';
+import { presentWrite, writeTaskSchema } from './collection-routes.js';
+import type { LibraryPlanTask, LibraryPlanTasks } from './library-plan-tasks.js';
+import type { WriteTasks } from './collection-tasks.js';
 import { toCandidate, type CandidateBody } from './candidate-body.js';
-import { isSystemPath } from './system-paths.js';
+import { isSystemFolder, resolvedPath, sharesFolder } from './system-paths.js';
 import { largestFirst } from './versions.js';
 import { isInside } from './notify/paths.js';
 import type { SeriesFilesStore } from './series-files.js';
@@ -43,7 +45,7 @@ import type { Execution, ExecutionStore } from './executions.js';
 import type { Probe, ProbeQueue } from './probe.js';
 import type { ExecutionReport } from './service.js';
 import type { EntryStore } from './entries.js';
-import type { EventBus } from './events.js';
+import type { EventBus, EventScope } from './events.js';
 import type { JobStore } from './jobs.js';
 import {
   ITEM_FILTERS,
@@ -83,8 +85,8 @@ import {
   librarySchema,
   namingReportSchema,
   paging,
-  selectionReportSchema,
-  selectionRunSchema,
+  pathString,
+  planTaskSchema,
   sizeSchema,
   progressSchema,
   transferProgressSchema,
@@ -97,6 +99,8 @@ import type { ConfigStore } from './settings.js';
 
 export interface LibraryContext {
   readonly config: ConfigStore;
+  /** Kinoshelf's own folder: no library may read it, nor hold it. */
+  readonly configDir: string;
   readonly jobs: JobStore;
   readonly entries: EntryStore;
   readonly items: LibraryItemStore;
@@ -111,7 +115,17 @@ export interface LibraryContext {
   readonly collections: CollectionStore;
   /** Changes the collection of movies and writes their NFO again. */
   readonly collectionEditor: CollectionEditor;
+  /** The changes of collection in flight: one per library, followed by the page. */
+  readonly collectionWrites: WriteTasks;
+  /** An undo, a tidy-up or a run of IMDb ratings is rewriting files: a change of collection waits. */
+  readonly writeBlocked: () => boolean;
   readonly imdbNfo: ImdbNfo;
+  /** Writes a library's NFO again from what TMDB says today. */
+  readonly nfoRegenerator: NfoRegenerator;
+  /** The regenerations in flight: one per library, followed by the page. */
+  readonly nfoTasks: NfoTasks;
+  /** A scan, a transfer, an undo, a tidy-up or another change of NFO is running. */
+  readonly regenerateBlocked: () => boolean;
   /** Plans and queues the transfers of a scan's files (see `POST /api/plans/{id}/execute`). */
   readonly batch: {
     readonly dryRun: (
@@ -123,11 +137,33 @@ export interface LibraryContext {
     /** Plans the version names of movies (see `Service.planVersions`). */
     readonly planVersions: (
       jobId: string,
-      entryIds: readonly string[],
+      targets: readonly { entryId: string; path: string }[],
       screenSize?: string,
-    ) => Promise<{ ready: Map<string, PlanItem>; refused: Map<string, PlanItem> }>;
-    readonly commitVersions: (ready: ReadonlyMap<string, PlanItem>) => void;
+      onProgress?: (done: number, total: number, current: string) => void,
+    ) => Promise<{
+      ready: Map<string, PlanItem>;
+      refused: Map<string, PlanItem>;
+      failed: Map<string, Error>;
+    }>;
+    /** Plans again, against the disk as it is, what the scan planned (see `Service.planLive`). */
+    readonly planLive: (
+      jobId: string,
+      libraryId: string,
+      targets: readonly { entryId: string; path: string }[],
+      onProgress?: (done: number, total: number, current: string) => void,
+    ) => Promise<{
+      ready: Map<string, PlanItem>;
+      refused: Map<string, PlanItem>;
+      unchanged: Set<string>;
+      gone: Set<string>;
+      failed: Map<string, Error>;
+    }>;
+    readonly commitPlans: (ready: ReadonlyMap<string, PlanItem>) => void;
   };
+  /** The Organize, Complete and version renames being planned: one per library, followed by the page. */
+  readonly planTasks: LibraryPlanTasks;
+  /** Tells the log (under `scan`) that planning a work again failed, the others going on. */
+  readonly planFailed: (libraryId: string, error: Error) => void;
   /** The provider's details of a work, for the page of one item. */
   readonly details: (
     kind: 'movie' | 'series',
@@ -135,14 +171,19 @@ export interface LibraryContext {
   ) => Promise<MovieDetails | SeriesDetails | null>;
   readonly events: EventBus;
   readonly runner: JobRunner;
+  /** A scan, a transfer, an undo or a tidy-up runs: what rewrites files of the library must wait. */
+  readonly busy: () => boolean;
   readonly progress: ProgressTracker;
   /** Shapes a job like `GET /api/jobs/{id}`. */
   readonly presentJob: (job: ReturnType<JobStore['create']>) => unknown;
 }
 
+const presentPlanTask = (task: LibraryPlanTask) => ({ ...task });
+
 type Kind = 'movie' | 'series';
 type Into = { movie?: string; series?: string; anime?: string };
 type Mode = 'copy' | 'hardlink' | 'move';
+type Replace = NonNullable<LibraryConfig['replace']>;
 
 interface CreateBody {
   name: string;
@@ -152,6 +193,7 @@ interface CreateBody {
   naming?: Naming;
   metadata?: Metadata;
   names?: CustomNames;
+  replace?: Replace;
   mode?: Mode;
   threshold?: number;
   watch?: boolean;
@@ -166,15 +208,26 @@ interface PatchBody {
   naming?: Naming | null;
   metadata?: Metadata | null;
   names?: CustomNames | null;
+  replace?: Replace | null;
   mode?: Mode | null;
   threshold?: number | null;
   watch?: boolean;
 }
 
 /** A path the library names must be a folder that exists now, not a typo found at the first scan. */
-async function requireFolder(path: string): Promise<void> {
-  if (isSystemPath(path)) {
+async function requireFolder(path: string, configDir: string): Promise<void> {
+  // A relative path would be read from wherever the server happens to run.
+  if (!isAbsolute(path)) {
+    throw new ApiError(400, 'fs.not-absolute');
+  }
+  // Judged where it ends up: `..` and links can lead anywhere the name does not say.
+  if (await isSystemFolder(path)) {
     throw new ApiError(422, 'fs.system-folder', { path });
+  }
+  // The config folder holds `replaced/`, `backups/` and the database: scanned as media, they would
+  // be offered as arrivals, tidied or renamed.
+  if (sharesFolder(await resolvedPath(path), await resolvedPath(configDir))) {
+    throw new ApiError(422, 'library.source-in-config');
   }
   try {
     if (!(await stat(path)).isDirectory()) {
@@ -191,9 +244,9 @@ async function requireFolder(path: string): Promise<void> {
   }
 }
 
-async function validate(body: PatchBody): Promise<void> {
+async function validate(body: PatchBody, configDir: string): Promise<void> {
   if (body.source) {
-    await requireFolder(body.source);
+    await requireFolder(body.source, configDir);
   }
   if (body.names) {
     // The core's own refusal, with its code and parameters, says what is wrong with a name; the
@@ -202,20 +255,41 @@ async function validate(body: PatchBody): Promise<void> {
   }
 }
 
+/** Where each library's folder really is, links resolved, to compare what the disk reads. */
+async function realSources(libraries: readonly LibraryConfig[]): Promise<Map<string, string>> {
+  return new Map(
+    await Promise.all(
+      libraries.map(async (library): Promise<[string, string]> => [
+        library.id,
+        await resolvedPath(library.source),
+      ]),
+    ),
+  );
+}
+
 function requireSourceFree(
   libraries: readonly LibraryConfig[],
   source: string,
+  real: string,
+  realOthers: ReadonlyMap<string, string>,
   own?: string,
 ): void {
   const others = libraries.filter((library) => library.id !== own);
-  const same = others.find((library) => library.source === source);
+  // The real place of a library not seen when the paths were resolved (a race with another
+  // request) is its written one.
+  const placeOf = (library: LibraryConfig): string => realOthers.get(library.id) ?? library.source;
+  const same = others.find((library) => library.source === source || placeOf(library) === real);
   if (same) {
     throw new ApiError(409, 'library.source-taken', { name: same.name });
   }
   // A folder inside another is read by both: the files of the inner one belong to two scans, and
   // a downloads folder holding a library would offer the library's own files as arrivals.
   const nested = others.find(
-    (library) => isInside(source, library.source) || isInside(library.source, source),
+    (library) =>
+      isInside(source, library.source) ||
+      isInside(library.source, source) ||
+      isInside(real, placeOf(library)) ||
+      isInside(placeOf(library), real),
   );
   if (nested) {
     throw new ApiError(409, 'library.source-overlaps', { name: nested.name });
@@ -361,6 +435,25 @@ const imagesSchema = {
   },
 } as const;
 
+const nfoFilesSchema = {
+  type: 'array',
+  description:
+    'The NFO the profile wants for this item, checked on the disk now: the shared `movie.nfo` of ' +
+    'a movie, the `<file>.nfo` of an episode. Empty when it writes none.',
+  items: {
+    type: 'object',
+    required: ['path', 'present'],
+    properties: { path: { type: 'string' }, present: { type: 'boolean' } },
+  },
+} as const;
+
+/** A path is there, asked without holding the server: a busy or sleeping disk can take seconds. */
+const isThere = (path: string): Promise<boolean> =>
+  access(path).then(
+    () => true,
+    () => false,
+  );
+
 const ratingSchema = {
   type: 'object',
   nullable: true,
@@ -376,6 +469,15 @@ const ratingsSchema = {
   properties: { tmdb: ratingSchema, imdb: ratingSchema },
 } as const;
 
+/**
+ * What the scan of a library is about: the library itself when it is organized in place, the
+ * arrival folder when it is one (what is scanned there waits in Arrivals, it is no library's list).
+ */
+const scopeOfScan = (jobId: string, library: LibraryConfig): EventScope =>
+  library.type === undefined
+    ? { jobIds: [jobId], folderIds: [library.id] }
+    : { jobIds: [jobId], libraryIds: [library.id] };
+
 export function registerLibraryRoutes(api: FastifyInstance, ctx: LibraryContext): void {
   const { config: store, jobs, entries, items, probes, events, runner } = ctx;
 
@@ -390,10 +492,13 @@ export function registerLibraryRoutes(api: FastifyInstance, ctx: LibraryContext)
       naming: library.naming ?? null,
       metadata: library.metadata ?? null,
       names: library.names ?? null,
+      replace: library.replace ?? null,
       mode: library.mode ?? null,
       threshold: library.threshold ?? null,
       watch: library.watch ?? false,
-      lastScan: last ? { jobId: last.id, status: last.status } : null,
+      lastScan: last
+        ? { jobId: last.id, status: last.status, leftOut: jobs.leftOut(last.id).length }
+        : null,
       scanning: jobs.scanPending(library.id, library.source),
     };
   };
@@ -485,21 +590,26 @@ export function registerLibraryRoutes(api: FastifyInstance, ctx: LibraryContext)
     },
     async (request, reply) => {
       const body = request.body;
-      await validate(body);
+      await validate(body, ctx.configDir);
+      // Written without `..` or a trailing slash; the links are only resolved to compare.
+      const source = resolve(body.source);
+      const real = await resolvedPath(source);
+      const realOthers = await realSources(store.config.libraries ?? []);
       let created: LibraryConfig | undefined;
       await write((current) => {
         const libraries = current.libraries ?? [];
-        requireSourceFree(libraries, body.source);
+        requireSourceFree(libraries, source, real, realOthers);
         const id = libraryId(body.name, new Set(libraries.map((library) => library.id)));
         created = {
           id,
           name: body.name,
-          source: body.source,
+          source,
           ...(body.type !== undefined && { type: body.type }),
           ...(body.into !== undefined && { into: body.into }),
           ...(body.naming !== undefined && { naming: body.naming }),
           ...(body.metadata !== undefined && { metadata: body.metadata }),
           ...(body.names !== undefined && { names: body.names }),
+          ...(body.replace !== undefined && { replace: body.replace }),
           ...(body.mode !== undefined && { mode: body.mode }),
           ...(body.threshold !== undefined && { threshold: body.threshold }),
           ...(body.watch !== undefined && { watch: body.watch }),
@@ -509,8 +619,8 @@ export function registerLibraryRoutes(api: FastifyInstance, ctx: LibraryContext)
       // What a library holds is known from the start: the arrivals are compared with it, so its
       // scan is queued with the library, ahead of anything that comes after.
       if (created?.type) {
-        jobs.create(created.source, false, created.id);
-        events.emit('jobs');
+        const scan = jobs.create(created.source, false, created.id);
+        events.emitIn(scopeOfScan(scan.id, created), 'jobs');
         runner.kick();
       }
       return reply.code(201).send(present(created as LibraryConfig));
@@ -523,7 +633,7 @@ export function registerLibraryRoutes(api: FastifyInstance, ctx: LibraryContext)
       schema: {
         summary: 'Change a library',
         description:
-          'Only what is sent changes; `null` removes `naming`, `metadata`, `mode`, `threshold` or `into`; ' +
+          'Only what is sent changes; `null` removes `naming`, `metadata`, `mode`, `threshold`, `replace` or `into`; ' +
           'the type never changes. The id never changes. ' +
           'Same validation as `POST /api/libraries`. Files already planned keep the settings they ' +
           'were planned with; the next scan uses the new ones.',
@@ -542,13 +652,16 @@ export function registerLibraryRoutes(api: FastifyInstance, ctx: LibraryContext)
     async (request) => {
       const { id } = request.params;
       const previous = find(store.config, id);
-      await validate(request.body);
+      await validate(request.body, ctx.configDir);
+      const source = request.body.source === undefined ? undefined : resolve(request.body.source);
+      const real = source === undefined ? undefined : await resolvedPath(source);
+      const realOthers = await realSources(store.config.libraries ?? []);
       let updated: LibraryConfig | undefined;
       await write((current) => {
         const existing = find(current, id);
         const libraries = current.libraries ?? [];
-        if (request.body.source !== undefined) {
-          requireSourceFree(libraries, request.body.source, id);
+        if (source !== undefined && real !== undefined) {
+          requireSourceFree(libraries, source, real, realOthers, id);
         }
         const merged: Record<string, unknown> = { ...existing };
         for (const [key, value] of Object.entries(request.body)) {
@@ -556,7 +669,7 @@ export function registerLibraryRoutes(api: FastifyInstance, ctx: LibraryContext)
             // eslint-disable-next-line @typescript-eslint/no-dynamic-delete
             delete merged[key];
           } else if (value !== undefined) {
-            merged[key] = value;
+            merged[key] = key === 'source' ? source : value;
           }
         }
         updated = merged as unknown as LibraryConfig;
@@ -564,7 +677,7 @@ export function registerLibraryRoutes(api: FastifyInstance, ctx: LibraryContext)
           library.id === id ? (updated as LibraryConfig) : library,
         );
       });
-      if (request.body.source !== undefined && request.body.source !== previous.source) {
+      if (source !== undefined && source !== previous.source) {
         // What the old folder held is not what the new one holds: the next scan tells.
         items.forget(id);
         ctx.completeness.forget(id);
@@ -626,7 +739,7 @@ export function registerLibraryRoutes(api: FastifyInstance, ctx: LibraryContext)
         throw new ApiError(409, 'library.scan-in-progress');
       }
       const job = jobs.create(library.source, false, library.id);
-      events.emit('jobs');
+      events.emitIn(scopeOfScan(job.id, library), 'jobs');
       runner.kick();
       return reply.code(202).send(ctx.presentJob(job));
     },
@@ -651,7 +764,7 @@ export function registerLibraryRoutes(api: FastifyInstance, ctx: LibraryContext)
           type: 'object',
           required: ['path'],
           properties: {
-            path: { type: 'string', minLength: 1 },
+            path: pathString,
             candidate: matchBodySchema,
           },
           additionalProperties: false,
@@ -691,7 +804,7 @@ export function registerLibraryRoutes(api: FastifyInstance, ctx: LibraryContext)
         true,
         candidate ? toCandidate(candidate) : undefined,
       );
-      events.emit('jobs');
+      events.emitIn(scopeOfScan(job.id, library), 'jobs');
       runner.kick();
       return reply.code(202).send(ctx.presentJob(job));
     },
@@ -734,7 +847,7 @@ export function registerLibraryRoutes(api: FastifyInstance, ctx: LibraryContext)
           properties: {
             state: { type: 'string', enum: STATE_FILTERS },
             multi: { type: 'boolean' },
-            q: { type: 'string', minLength: 1 },
+            q: { type: 'string', minLength: 1, maxLength: 200 },
             collection: { type: 'string', minLength: 1 },
             sort: { type: 'string', enum: ITEM_SORTS },
             dir: { type: 'string', enum: SORT_DIRECTIONS },
@@ -906,6 +1019,22 @@ export function registerLibraryRoutes(api: FastifyInstance, ctx: LibraryContext)
     },
   );
 
+  /**
+   * The files that are versions of an item: those of a movie sit in its folder; an episode's NFO is
+   * its own, so it stands alone. A file still to validate is no version of the film its guess names.
+   */
+  const versionFilesOf = (library: LibraryConfig, item: LibraryItem): LibraryItem[] =>
+    item.kind === 'movie' && item.tmdbId !== null && !isUnsettled(item)
+      ? largestFirst(
+          items
+            .inFolder(library.id, dirname(item.path))
+            .filter(
+              (row) => row.kind === 'movie' && row.tmdbId === item.tmdbId && !isUnsettled(row),
+            ),
+          resolutionOfItem,
+        )
+      : [item];
+
   api.get<{ Params: { id: string; itemId: string } }>(
     '/api/libraries/:id/items/:itemId',
     {
@@ -913,10 +1042,10 @@ export function registerLibraryRoutes(api: FastifyInstance, ctx: LibraryContext)
         summary: 'The page of one item of a library',
         description:
           'The item as the list gives it, plus what the provider knows of the work (summary, ' +
-          'runtime in minutes, genres, `posterPath` and `backdropPath` for `GET /api/images`) and ' +
-          'what `ffprobe` reads of the file (`file`: codec, audio, size in bytes). Both are ' +
-          'best effort: with no TMDB answer or no `ffprobe`, the fields are empty and the page ' +
-          'still works. The file is read now unless the snapshot already has it up to date.',
+          'runtime in minutes, genres, `posterPath` and `backdropPath` for `GET /api/images`). ' +
+          'Best effort: with no TMDB answer the fields are empty and the page still works. What ' +
+          'lies on the disk (the files, `ffprobe`, subtitles, images, NFO) is read apart, by ' +
+          '`.../files` and `.../presence`.',
         params: {
           type: 'object',
           properties: { id: { type: 'string' }, itemId: { type: 'string' } },
@@ -933,10 +1062,6 @@ export function registerLibraryRoutes(api: FastifyInstance, ctx: LibraryContext)
               'posterPath',
               'backdropPath',
               'logoPath',
-              'images',
-              'file',
-              'versions',
-              'nfoFiles',
               'collectionChoice',
             ],
             properties: {
@@ -985,26 +1110,67 @@ export function registerLibraryRoutes(api: FastifyInstance, ctx: LibraryContext)
               posterPath: { type: 'string', nullable: true },
               backdropPath: { type: 'string', nullable: true },
               logoPath: { type: 'string', nullable: true },
-              images: imagesSchema,
+            },
+          },
+          401: errorSchema,
+          404: errorSchema,
+        },
+      },
+    },
+    async (request) => {
+      const library = find(store.config, request.params.id);
+      const [item] = items.byItemIds(library.id, [request.params.itemId]);
+      if (!item) {
+        throw new ApiError(404, 'library.item-not-found');
+      }
+      const details =
+        item.kind !== null && item.tmdbId !== null
+          ? await ctx.details(item.kind, item.tmdbId).catch(() => null)
+          : null;
+      return {
+        ...(presentItem(item) as object),
+        overview: details?.overview ?? null,
+        runtime: details?.kind === 'movie' ? (details.runtime ?? null) : null,
+        ratings: { tmdb: details?.rating ?? null, imdb: details?.imdbRating ?? null },
+        genres: details?.genres ?? [],
+        posterPath: details?.posterPath ?? null,
+        backdropPath: details?.backdropPath ?? null,
+        logoPath: details?.logoPath ?? null,
+        collectionChoice:
+          item.kind === 'movie' && item.tmdbId !== null && !isUnsettled(item)
+            ? collectionChoiceOf(library, item)
+            : null,
+      };
+    },
+  );
+
+  api.get<{ Params: { id: string; itemId: string } }>(
+    '/api/libraries/:id/items/:itemId/files',
+    {
+      schema: {
+        summary: 'The files of an item, as ffprobe reads them, with their subtitles',
+        description:
+          'The files of the movie (this one alone for anything else), each with what `ffprobe` ' +
+          'reads of it (`file`: codec, audio, size in bytes; read now unless the snapshot has it ' +
+          'up to date) and the subtitle files lying beside it now. Read apart from the page of the ' +
+          'item, which must not wait for the disk or for a probe: the page asks when it is shown, ' +
+          'and drops the answer if the user moved on. Best effort: with no `ffprobe`, `file` is ' +
+          'empty.',
+        params: {
+          type: 'object',
+          properties: { id: { type: 'string' }, itemId: { type: 'string' } },
+        },
+        response: {
+          200: {
+            type: 'object',
+            required: ['file', 'versions'],
+            properties: {
               file: fileSchema,
               versions: {
                 type: 'array',
                 description:
                   'The files of the movie (this one alone for anything else), each read as `file` is.',
-                items: {
-                  ...versionSchema,
-                },
-              },
-              nfoFiles: {
-                type: 'array',
-                description:
-                  'The NFO the profile wants for this item, checked on the disk now: the shared ' +
-                  '`movie.nfo` of a movie, the `<file>.nfo` of an episode. Empty when it writes none.',
-                items: {
-                  type: 'object',
-                  required: ['path', 'present'],
-                  properties: { path: { type: 'string' }, present: { type: 'boolean' } },
-                },
+                items: { ...versionSchema },
               },
             },
           },
@@ -1019,63 +1185,71 @@ export function registerLibraryRoutes(api: FastifyInstance, ctx: LibraryContext)
       if (!item) {
         throw new ApiError(404, 'library.item-not-found');
       }
-      // The versions of a movie sit in its folder; an episode's NFO is its own, so it stands alone.
-      // A file still to validate is no version of the film its guess names.
-      const movie = item.kind === 'movie' && item.tmdbId !== null && !isUnsettled(item);
-      const files = movie
-        ? largestFirst(
-            items
-              .inFolder(library.id, dirname(item.path))
-              .filter(
-                (row) => row.kind === 'movie' && row.tmdbId === item.tmdbId && !isUnsettled(row),
-              ),
-            resolutionOfItem,
-          )
-        : [item];
-      const [details, probed, subtitles] = await Promise.all([
-        item.kind !== null && item.tmdbId !== null
-          ? ctx.details(item.kind, item.tmdbId).catch(() => null)
-          : null,
+      const files = versionFilesOf(library, item);
+      const [probed, subtitles] = await Promise.all([
         Promise.all(files.map((row) => probes.now(library.id, row.path))),
         // What lies beside the video now, which a probe tied to its size and date cannot tell.
         Promise.all(files.map((row) => findSubtitles(row.path))),
       ]);
-      const profile = buildProfile(libraryProfile(library, store.config));
-      const folder = dirname(item.path);
-      const nfo =
-        item.kind === null
-          ? { expected: [], present: [] }
-          : nfoCoverage(
-              expectedNfoPaths(
-                profile,
-                item.kind,
-                // A movie directly in the library's folder has none of its own: nothing is shared.
-                folder === resolve(library.source) ? [] : [folder],
-                files.map((row) => basename(row.path, extname(row.path))),
-              ),
-              existsSync,
-            );
       return {
-        ...(presentItem(item) as object),
-        overview: details?.overview ?? null,
-        runtime: details?.kind === 'movie' ? (details.runtime ?? null) : null,
-        ratings: { tmdb: details?.rating ?? null, imdb: details?.imdbRating ?? null },
-        genres: details?.genres ?? [],
-        posterPath: details?.posterPath ?? null,
-        backdropPath: details?.backdropPath ?? null,
-        logoPath: details?.logoPath ?? null,
-        images: ctx.artwork.presence(() => ctx.artwork.movie(library, item)),
         file: presentFile(probed[files.findIndex((row) => row.path === item.path)]),
         versions: files.map((row, index) => ({
           ...(presentVersion(row, probed[index]) as object),
           subtitles: (subtitles[index] ?? []).map(presentSubtitle),
         })),
-        nfoFiles: nfo.expected.map((path) => ({ path, present: nfo.present.includes(path) })),
-        collectionChoice:
-          item.kind === 'movie' && item.tmdbId !== null && !isUnsettled(item)
-            ? collectionChoiceOf(library, item)
-            : null,
       };
+    },
+  );
+
+  api.get<{ Params: { id: string; itemId: string } }>(
+    '/api/libraries/:id/items/:itemId/presence',
+    {
+      schema: {
+        summary: 'Which images and NFO of an item are on the disk',
+        description:
+          'Read apart from the page of the item, which must not wait for the disk: the page asks ' +
+          'when it is shown, and drops the answer if the user moved on. `images` says which of the ' +
+          'poster, fanart and logo are in place (`null` when they cannot be changed from here); ' +
+          '`nfoFiles` the NFO the profile wants and whether each is there.',
+        params: {
+          type: 'object',
+          properties: { id: { type: 'string' }, itemId: { type: 'string' } },
+        },
+        response: {
+          200: {
+            type: 'object',
+            required: ['images', 'nfoFiles'],
+            properties: { images: imagesSchema, nfoFiles: nfoFilesSchema },
+          },
+          401: errorSchema,
+          404: errorSchema,
+        },
+      },
+    },
+    async (request) => {
+      const library = find(store.config, request.params.id);
+      const [item] = items.byItemIds(library.id, [request.params.itemId]);
+      if (!item) {
+        throw new ApiError(404, 'library.item-not-found');
+      }
+      const files = versionFilesOf(library, item);
+      const profile = buildProfile(libraryProfile(library, store.config));
+      const folder = dirname(item.path);
+      const expected =
+        item.kind === null
+          ? []
+          : expectedNfoPaths(
+              profile,
+              item.kind,
+              // A movie directly in the library's folder has none of its own: nothing is shared.
+              folder === resolve(library.source) ? [] : [folder],
+              files.map((row) => basename(row.path, extname(row.path))),
+            );
+      const [images, nfoFiles] = await Promise.all([
+        ctx.artwork.presence(() => ctx.artwork.movie(library, item)),
+        Promise.all(expected.map(async (path) => ({ path, present: await isThere(path) }))),
+      ]);
+      return { images, nfoFiles };
     },
   );
 
@@ -1119,8 +1293,11 @@ export function registerLibraryRoutes(api: FastifyInstance, ctx: LibraryContext)
           'any override), `none`, or `custom` with a `name`. The choice is kept apart from TMDB’s ' +
           'record, so a refresh does not overwrite it. Only the `<set>` of the NFO changes, and ' +
           'nothing moves: the NFO is generated again as a whole, so one that was edited since is ' +
-          'left as it is (`kept`). The batch can be undone from the history. 409 ' +
-          '`library.no-collections` for a library that writes no NFO.',
+          'left as it is (`kept`). The batch can be undone from the history. Answers 202 at once: the ' +
+          'change reads each movie and writes each NFO, so `GET /api/libraries/{id}/collection/write` ' +
+          'follows it. 409 `library.no-collections` for a library that writes no NFO, 409 ' +
+          '`collection.write-in-progress`, 409 `collection.write-busy` (an undo, a tidy-up or a run of ' +
+          'IMDb ratings is rewriting files).',
         params: idParams,
         body: {
           type: 'object',
@@ -1139,22 +1316,7 @@ export function registerLibraryRoutes(api: FastifyInstance, ctx: LibraryContext)
           additionalProperties: false,
         },
         response: {
-          200: {
-            type: 'object',
-            required: ['movies', 'rewritten', 'unchanged', 'kept', 'missing', 'batchId'],
-            properties: {
-              movies: { type: 'integer' },
-              rewritten: { type: 'integer', description: 'NFO written again.' },
-              unchanged: { type: 'integer', description: 'NFO that already said it.' },
-              kept: { type: 'integer', description: 'NFO edited since: left as they are.' },
-              missing: { type: 'integer', description: 'NFO not on the disk yet.' },
-              batchId: {
-                type: 'string',
-                nullable: true,
-                description: 'To undo, when any was written.',
-              },
-            },
-          },
+          202: writeTaskSchema,
           401: errorSchema,
           404: errorSchema,
           409: errorSchema,
@@ -1163,19 +1325,34 @@ export function registerLibraryRoutes(api: FastifyInstance, ctx: LibraryContext)
         },
       },
     },
-    async (request) => {
+    (request, reply) => {
       const library = find(store.config, request.params.id);
       const { items: ids, choice, name } = request.body;
-      const result = await ctx.collectionEditor.apply(
+      // Checked now, so a refusal is the answer; only the work that lasts runs in the background.
+      const change = ctx.collectionEditor.prepare(
         library,
         ids,
         choice === 'custom' ? { mode: 'custom', name: name ?? '' } : { mode: choice },
       );
-      if (result.batchId !== null) {
-        events.emit('history');
+      if (ctx.collectionWrites.isRunning(library.id)) {
+        throw new ApiError(409, 'collection.write-in-progress');
       }
-      events.emit('jobs');
-      return result;
+      if (ctx.writeBlocked()) {
+        throw new ApiError(409, 'collection.write-busy');
+      }
+      const scope = { libraryIds: [library.id] };
+      const task = ctx.collectionWrites.start(
+        library.id,
+        'set',
+        (onProgress) => change.run(onProgress),
+        (ended) => {
+          if (ended.result?.batchId) {
+            events.emitIn(scope, 'history');
+          }
+          events.emitIn(scope, 'jobs');
+        },
+      );
+      return reply.code(202).send(presentWrite(task));
     },
   );
 
@@ -1191,7 +1368,8 @@ export function registerLibraryRoutes(api: FastifyInstance, ctx: LibraryContext)
           'the batch undoable from the history. An NFO that already has the rating (`already`) or ' +
           'whose work the downloaded file does not know (`noRating`) is left alone. ' +
           '409 `imdb.not-enabled` / `imdb.not-downloaded` while the setting is off or the file ' +
-          'is not there yet.',
+          'is not there yet, and 409 `maintenance.imdb-nfo-busy` while a scan, a transfer, a tidy-up ' +
+          'or an undo runs.',
         params: idParams,
         body: {
           type: 'object',
@@ -1223,6 +1401,9 @@ export function registerLibraryRoutes(api: FastifyInstance, ctx: LibraryContext)
       if (library.type === undefined) {
         throw new ApiError(409, 'library.not-typed');
       }
+      if (ctx.busy()) {
+        throw new ApiError(409, 'maintenance.imdb-nfo-busy');
+      }
       const { tmdbId } = request.body;
       if (!ctx.imdbNfo.works(library).includes(tmdbId)) {
         throw new ApiError(404, 'library.item-not-found');
@@ -1232,9 +1413,161 @@ export function registerLibraryRoutes(api: FastifyInstance, ctx: LibraryContext)
         { tmdbIds: [tmdbId] },
       );
       if (batchId !== null) {
-        events.emit('history');
+        events.emitIn({ libraryIds: [library.id] }, 'history');
       }
       return { rewritten, already, noRating, kept, missing, batchId };
+    },
+  );
+
+  const nfoRegenerateSchema = {
+    type: 'object',
+    required: ['dryRun', 'tmdbIds', 'status', 'done', 'total', 'current', 'result', 'error'],
+    properties: {
+      dryRun: { type: 'boolean' },
+      tmdbIds: { type: 'array', nullable: true, items: { type: 'integer' } },
+      status: { type: 'string', enum: ['running', 'done', 'failed'] },
+      done: { type: 'integer', description: 'Works handled.' },
+      total: { type: 'integer', description: 'Works to handle.' },
+      current: { type: 'string', nullable: true },
+      result: {
+        type: 'object',
+        nullable: true,
+        required: [
+          'works',
+          'dryRun',
+          'rewritten',
+          'unchanged',
+          'kept',
+          'missing',
+          'unknown',
+          'batchId',
+        ],
+        properties: {
+          works: { type: 'integer' },
+          dryRun: { type: 'boolean' },
+          rewritten: {
+            type: 'integer',
+            description: 'NFO written again (would be, on a dry run).',
+          },
+          unchanged: { type: 'integer', description: 'NFO that already say what TMDB gives.' },
+          kept: {
+            type: 'integer',
+            description: 'NFO Kinoshelf did not write or that were edited since: left as they are.',
+          },
+          missing: { type: 'integer', description: 'NFO not on the disk yet.' },
+          unknown: { type: 'integer', description: 'Works TMDB does not know any more.' },
+          batchId: {
+            type: 'string',
+            nullable: true,
+            description: 'To undo, when any was written.',
+          },
+        },
+      },
+      error: {
+        type: 'object',
+        nullable: true,
+        required: ['code', 'params'],
+        properties: {
+          code: { type: 'string' },
+          params: { type: 'object', additionalProperties: true },
+        },
+      },
+    },
+  } as const;
+
+  api.post<{
+    Params: { id: string };
+    Body: { dryRun?: boolean; tmdbIds?: number[] } | undefined;
+  }>(
+    '/api/libraries/:id/nfo-regenerate',
+    {
+      schema: {
+        summary: 'Write the NFO of a library, or of some works, again',
+        description:
+          'Generates the NFO again from what TMDB says today, so what was added since they were ' +
+          'written (a rating, tags, a certification, a change of language) reaches them. A movie’s ' +
+          'NFO in each folder it sits in, a show’s `tvshow.nfo` and the NFO of each of its videos ' +
+          'are written together. Only an NFO Kinoshelf wrote and nobody edited since is replaced ' +
+          '(`kept` otherwise: by hand, or by a player); the old one goes to `replaced/` and the ' +
+          'batch can be undone from the history. `dryRun` reads everything and writes nothing: ' +
+          'its result counts what would be rewritten. `tmdbIds` narrows it to some works. Answers ' +
+          '202 at once, `GET /api/libraries/{id}/nfo-regenerate` follows it. 409 ' +
+          '`library.no-nfo`, `nfo.regenerate-in-progress`, `nfo.regenerate-busy`.',
+        params: idParams,
+        body: {
+          type: 'object',
+          properties: {
+            dryRun: { type: 'boolean' },
+            tmdbIds: {
+              type: 'array',
+              minItems: 1,
+              maxItems: MAX_SELECTION,
+              items: { type: 'integer' },
+            },
+          },
+          additionalProperties: false,
+        },
+        response: {
+          202: nfoRegenerateSchema,
+          401: errorSchema,
+          404: errorSchema,
+          409: errorSchema,
+        },
+      },
+    },
+    (request, reply) => {
+      const library = find(store.config, request.params.id);
+      if (library.type === undefined) {
+        throw new ApiError(409, 'library.not-typed');
+      }
+      const dryRun = request.body?.dryRun ?? false;
+      const tmdbIds = request.body?.tmdbIds;
+      // Checked now, so a refusal is the answer; only the work that lasts runs in the background.
+      const change = ctx.nfoRegenerator.prepare(library, tmdbIds);
+      if (ctx.nfoTasks.isRunning(library.id)) {
+        throw new ApiError(409, 'nfo.regenerate-in-progress');
+      }
+      if (ctx.regenerateBlocked()) {
+        throw new ApiError(409, 'nfo.regenerate-busy');
+      }
+      const task = ctx.nfoTasks.start(
+        library.id,
+        change,
+        { dryRun, ...(tmdbIds !== undefined && { tmdbIds }) },
+        (ended) => {
+          if (ended.result?.batchId) {
+            events.emitIn({ libraryIds: [library.id] }, 'history');
+          }
+        },
+      );
+      return reply.code(202).send({ ...task });
+    },
+  );
+
+  api.get<{ Params: { id: string } }>(
+    '/api/libraries/:id/nfo-regenerate',
+    {
+      schema: {
+        summary: 'The latest regeneration of the NFO of a library',
+        description:
+          'How far the run started by `POST /api/libraries/{id}/nfo-regenerate` got, and what it ' +
+          'came to. Kept in memory: a restart forgets it. `regeneration` is `null` when none ran.',
+        params: idParams,
+        response: {
+          200: {
+            type: 'object',
+            required: ['regeneration'],
+            properties: { regeneration: { ...nfoRegenerateSchema, nullable: true } },
+          },
+          401: errorSchema,
+          404: errorSchema,
+        },
+      },
+    },
+    (request) => {
+      const library = find(store.config, request.params.id);
+      const task = ctx.nfoTasks.of(library.id);
+      return { regeneration: task ? { ...task } : null };
     },
   );
 
@@ -1279,7 +1612,7 @@ export function registerLibraryRoutes(api: FastifyInstance, ctx: LibraryContext)
         querystring: {
           type: 'object',
           properties: {
-            q: { type: 'string', minLength: 1 },
+            q: { type: 'string', minLength: 1, maxLength: 200 },
             missing: { type: 'boolean' },
             incomplete: { type: 'boolean' },
             state: { type: 'string', enum: [...SHOW_FILTERS] },
@@ -1363,7 +1696,6 @@ export function registerLibraryRoutes(api: FastifyInstance, ctx: LibraryContext)
               'posterPath',
               'backdropPath',
               'logoPath',
-              'images',
               'status',
               'determined',
               'missing',
@@ -1380,7 +1712,6 @@ export function registerLibraryRoutes(api: FastifyInstance, ctx: LibraryContext)
               posterPath: { type: 'string', nullable: true },
               backdropPath: { type: 'string', nullable: true },
               logoPath: { type: 'string', nullable: true },
-              images: imagesSchema,
               status: { type: 'string', nullable: true, description: 'The provider’s wording.' },
               determined: { type: 'boolean' },
               missing: { type: 'integer', nullable: true },
@@ -1423,7 +1754,6 @@ export function registerLibraryRoutes(api: FastifyInstance, ctx: LibraryContext)
         posterPath: details?.posterPath ?? null,
         backdropPath: details?.backdropPath ?? null,
         logoPath: details?.logoPath ?? null,
-        images: ctx.artwork.presence(() => ctx.artwork.show(library, tmdbId)),
         status: details?.status ?? null,
         determined: counted !== null,
         missing: counted ? missingOf(counted.seasons) : null,
@@ -1440,6 +1770,37 @@ export function registerLibraryRoutes(api: FastifyInstance, ctx: LibraryContext)
           episodes: season.episodes.map(presentEpisode),
         })),
       };
+    },
+  );
+
+  api.get<{ Params: { id: string; tmdbId: number } }>(
+    '/api/libraries/:id/shows/:tmdbId/presence',
+    {
+      schema: {
+        summary: 'Which images of a show are on the disk',
+        description:
+          'Read apart from the page of the show, which must not wait for the disk: the page asks ' +
+          'when it is shown, and drops the answer if the user moved on. `images` says which of the ' +
+          'poster, fanart and logo are in place (`null` when they cannot be changed from here).',
+        params: {
+          type: 'object',
+          properties: { id: { type: 'string' }, tmdbId: { type: 'integer' } },
+        },
+        response: {
+          200: { type: 'object', required: ['images'], properties: { images: imagesSchema } },
+          401: errorSchema,
+          404: errorSchema,
+          409: errorSchema,
+        },
+      },
+    },
+    async (request) => {
+      const library = seriesLibrary(request.params.id);
+      const { tmdbId } = request.params;
+      if (items.ofShow(library.id, tmdbId).length === 0) {
+        throw new ApiError(404, 'library.item-not-found');
+      }
+      return { images: await ctx.artwork.presence(() => ctx.artwork.show(library, tmdbId)) };
     },
   );
 
@@ -1472,7 +1833,7 @@ export function registerLibraryRoutes(api: FastifyInstance, ctx: LibraryContext)
         if (!items.acknowledgeSeason(library.id, tmdbId, season, accept)) {
           throw new ApiError(404, 'library.item-not-found');
         }
-        events.emit('history');
+        events.emitIn({ libraryIds: [library.id] }, 'history');
         return reply.code(204).send();
       },
     });
@@ -1517,21 +1878,21 @@ export function registerLibraryRoutes(api: FastifyInstance, ctx: LibraryContext)
           },
         },
         response: {
-          200: selectionReportSchema,
-          202: selectionRunSchema,
+          202: planTaskSchema,
           401: errorSchema,
           404: errorSchema,
           409: errorSchema,
         },
       },
     },
-    async (request, reply) => {
+    (request, reply) => {
       const library = find(store.config, request.params.id);
       if (library.type === undefined) {
         throw new ApiError(409, 'library.not-typed');
       }
+      const { dryRun = false, version = false, screenSize } = request.body;
       const rows = items.byItemIds(library.id, request.body.items);
-      if (!request.body.dryRun) {
+      if (!dryRun) {
         // A batch still waiting or running holds its entries: a second one would do the same work twice.
         const pending = ctx.executions.pendingEntries();
         const held = rows.some(({ scanJobId, entryId }) => {
@@ -1545,68 +1906,12 @@ export function registerLibraryRoutes(api: FastifyInstance, ctx: LibraryContext)
           throw new ApiError(409, 'library.transfer-in-progress');
         }
       }
-      const skipped = new Set(request.body.items);
-      if (request.body.version) {
-        // The files that can take a version: movies and episodes nobody settled, whatever the scan made of them.
-        const eligible = new Map<string, Set<string>>();
-        const byJob = new Map<string, string[]>();
-        for (const row of rows) {
-          const { scanJobId, entryId } = row;
-          if (scanJobId === null || entryId === null) {
-            continue;
-          }
-          if (!eligible.has(scanJobId)) {
-            eligible.set(scanJobId, entries.versionableIds(scanJobId));
-          }
-          if (eligible.get(scanJobId)?.has(entryId)) {
-            byJob.set(scanJobId, [...(byJob.get(scanJobId) ?? []), entryId]);
-          }
-        }
-        const ready = new Map<string, Map<string, PlanItem>>();
-        let refused = 0;
-        const named = new Set<string>();
-        for (const [jobId, entryIds] of byJob) {
-          const planned = await ctx.batch.planVersions(jobId, entryIds, request.body.screenSize);
-          refused += planned.refused.size;
-          if (planned.ready.size > 0) {
-            ready.set(jobId, planned.ready);
-          }
-          for (const entryId of planned.ready.keys()) {
-            named.add(entryId);
-          }
-        }
-        if (ready.size === 0) {
-          throw new ApiError(
-            409,
-            refused > 0 ? 'library.version-unavailable' : 'library.nothing-to-do',
-          );
-        }
-        for (const row of rows) {
-          if (row.entryId !== null && named.has(row.entryId)) {
-            skipped.delete(itemId(row.path));
-          }
-        }
-        if (request.body.dryRun) {
-          const reports = await Promise.all(
-            [...ready].map(([jobId, plans]) => ctx.batch.dryRun(jobId, [...plans.keys()], plans)),
-          );
-          return {
-            batchId: reports[0]?.batchId ?? '',
-            dryRun: true,
-            items: reports.flatMap((report) => report.items),
-            skipped: [...skipped],
-          };
-        }
-        const executions = [...ready].map(([jobId, plans]) => {
-          ctx.batch.commitVersions(plans);
-          return ctx.batch.enqueue(jobId, [...plans.keys()]);
-        });
-        events.emit('jobs');
-        runner.kick();
-        return reply.code(202).send({ executions, skipped: [...skipped] });
+      if (ctx.planTasks.isRunning(library.id)) {
+        throw new ApiError(409, 'library.plan-in-progress');
       }
-      // What the scan planned, by the job that scanned it: its entries are what can still run.
-      const byJob = new Map<string, string[]>();
+      // What the scan said can still run, by the job that scanned it. Only this is read from the
+      // snapshot: what each file will do is planned again against the disk, in the background.
+      const targets = new Map<string, { entryId: string; path: string }[]>();
       const runnable = new Map<string, Set<string>>();
       for (const row of rows) {
         const { scanJobId, entryId } = row;
@@ -1614,33 +1919,113 @@ export function registerLibraryRoutes(api: FastifyInstance, ctx: LibraryContext)
           continue;
         }
         if (!runnable.has(scanJobId)) {
-          runnable.set(scanJobId, entries.executableIds(scanJobId));
+          // The files that can take a version are movies and episodes nobody settled, whatever the scan made of them.
+          runnable.set(
+            scanJobId,
+            version ? entries.versionableIds(scanJobId) : entries.executableIds(scanJobId),
+          );
         }
         if (runnable.get(scanJobId)?.has(entryId)) {
-          const ids = byJob.get(scanJobId) ?? [];
-          ids.push(entryId);
-          byJob.set(scanJobId, ids);
-          skipped.delete(itemId(row.path));
+          targets.set(scanJobId, [...(targets.get(scanJobId) ?? []), { entryId, path: row.path }]);
         }
       }
-      if (byJob.size === 0) {
+      if (targets.size === 0) {
         throw new ApiError(409, 'library.nothing-to-do');
       }
-      if (request.body.dryRun) {
-        const reports = await Promise.all(
-          [...byJob].map(([jobId, entryIds]) => ctx.batch.dryRun(jobId, entryIds)),
-        );
-        return {
-          batchId: reports[0]?.batchId ?? '',
-          dryRun: true,
-          items: reports.flatMap((report) => report.items),
-          skipped: [...skipped],
-        };
-      }
-      const executions = [...byJob].map(([jobId, entryIds]) => ctx.batch.enqueue(jobId, entryIds));
-      events.emit('jobs');
-      runner.kick();
-      return reply.code(202).send({ executions, skipped: [...skipped] });
+      const scope = { libraryIds: [library.id] };
+      const task = ctx.planTasks.start(
+        library.id,
+        dryRun,
+        async (onProgress) => {
+          const skipped = new Set(request.body.items);
+          const plans = new Map<string, Map<string, PlanItem>>();
+          let refused = 0;
+          let cause: Error | undefined;
+          for (const [jobId, files] of targets) {
+            const planned = version
+              ? await ctx.batch.planVersions(jobId, files, screenSize, onProgress)
+              : await ctx.batch.planLive(jobId, library.id, files, onProgress);
+            refused += planned.refused.size;
+            for (const error of new Set(planned.failed.values())) {
+              cause ??= error;
+              ctx.planFailed(library.id, error);
+            }
+            if (planned.ready.size > 0) {
+              plans.set(jobId, planned.ready);
+            }
+          }
+          if (plans.size === 0) {
+            // Nothing could be planned because the provider failed: say that, not "nothing to do".
+            if (cause !== undefined) {
+              throw cause;
+            }
+            throw new ApiError(
+              409,
+              version && refused > 0 ? 'library.version-unavailable' : 'library.nothing-to-do',
+            );
+          }
+          const named = new Set([...plans.values()].flatMap((planned) => [...planned.keys()]));
+          for (const row of rows) {
+            if (row.entryId !== null && named.has(row.entryId)) {
+              skipped.delete(itemId(row.path));
+            }
+          }
+          if (dryRun) {
+            const reports = await Promise.all(
+              [...plans].map(([jobId, planned]) =>
+                ctx.batch.dryRun(jobId, [...planned.keys()], planned),
+              ),
+            );
+            return {
+              report: {
+                batchId: reports[0]?.batchId ?? '',
+                dryRun: true,
+                items: reports.flatMap((report) => report.items),
+              },
+              skipped: [...skipped],
+            };
+          }
+          const executions = [...plans].map(([jobId, planned]) => {
+            ctx.batch.commitPlans(planned);
+            return ctx.batch.enqueue(jobId, [...planned.keys()]);
+          });
+          runner.kick();
+          return { executions, skipped: [...skipped] };
+        },
+        () => {
+          events.emitIn(scope, 'jobs');
+        },
+      );
+      return reply.code(202).send(presentPlanTask(task));
+    },
+  );
+
+  api.get<{ Params: { id: string } }>(
+    '/api/libraries/:id/execute',
+    {
+      schema: {
+        summary: 'Follow the latest Organize, Complete or version rename of a library',
+        description:
+          'The task `POST /api/libraries/{id}/execute` started: `status`, how far it got (`done` of `total` ' +
+          'files planned again, `current` the last), then the `report` of a `dryRun` or the `executions` ' +
+          'queued, with the `skipped` items, or the `error`. In memory: a restart forgets it; `null` ' +
+          'when none ran since. Announced by the `progress` event.',
+        params: idParams,
+        response: {
+          200: {
+            type: 'object',
+            required: ['task'],
+            properties: { task: { ...planTaskSchema, nullable: true } },
+          },
+          401: errorSchema,
+          404: errorSchema,
+        },
+      },
+    },
+    (request) => {
+      const library = find(store.config, request.params.id);
+      const task = ctx.planTasks.of(library.id);
+      return { task: task ? presentPlanTask(task) : null };
     },
   );
 }

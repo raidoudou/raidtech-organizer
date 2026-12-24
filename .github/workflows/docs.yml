@@ -25,13 +25,19 @@ jobs:
           # The pages show when they were last updated, from the history.
           fetch-depth: 0
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 26
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      # A broken link fails the build.
+      # An outdated or missing French page is said, never a reason not to publish the English ones.
+      - run: node scripts/docs-i18n.mjs stale --ci
+      # A broken link fails the build, then the links of the built pages are followed (the sources
+      # are checked by VitePress, not what `rewrites` makes of them).
       - run: pnpm docs:build
+        env:
+          DOCS_BASE: /kinoshelf/
+      - run: pnpm docs:links
         env:
           DOCS_BASE: /kinoshelf/
       - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0

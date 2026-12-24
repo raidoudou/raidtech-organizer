@@ -6,6 +6,7 @@
   import { t } from '../lib/i18n.svelte.js';
   import {
     defaultLibrary,
+    fittingLibraries,
     folderOf,
     libraryLinkOf,
     pickedLibrary,
@@ -114,6 +115,18 @@
     return seasons;
   });
   const name = $derived(label(entry, siblings));
+  /**
+   * The kind the libraries are narrowed to: the candidate's once one is chosen, since the name's
+   * reading is a guess (a film called `Jeanne Dielman, 23, quai du Commerce` reads as an episode).
+   */
+  const fitKind = $derived(selected?.kind ?? entry.kind);
+  const options = $derived(fittingLibraries(entry.destinationOptions, fitKind));
+  // The library follows the candidate's kind: one of another kind gives way to the first fit.
+  $effect(() => {
+    if (!options.some(({ id }) => id === library)) {
+      library = options[0]?.id ?? '';
+    }
+  });
   /** Only a library other than the default one is a choice; the server knows the default. */
   const chosenLibrary = $derived(pickedLibrary(entry, library));
   const chosenSize = $derived(screenSize === '' ? undefined : screenSize);
@@ -139,8 +152,9 @@
   const reasons = (list: readonly ConflictBody[]): string =>
     list
       .map((c) => {
-        // A kind with no library to receive it says so, rather than "the name cannot be built".
-        if (c.detail?.code.startsWith('plan.no-')) {
+        // The cause the planner gave (no library for the kind, no year, a probe that failed…) says
+        // more than "the name cannot be built".
+        if (c.detail) {
           return messageOf(t, new ApiError(422, c.detail.code, c.detail.params));
         }
         const reason = t(`conflict.${c.reason}` as MessageKey);
@@ -244,9 +258,10 @@
         api.post,
         {
           get: api.get,
+          // eslint-disable-next-line no-restricted-syntax -- only wakes `untilEnded`, which reads one at a time
           changes: (listener) => onTopics(['progress', 'ready'], listener),
-          onprogress: (done, total) => {
-            validations.progress(id, done, total);
+          onprogress: (done, total, phase) => {
+            validations.progress(id, done, total, phase);
           },
         },
       );
@@ -313,6 +328,25 @@
     }
   }
 
+  /**
+   * The episodes TMDB does not list are accepted as they are, for this series: no warning from now
+   * on, in the next scans either. Nothing is validated. The panel may not be re-read (the page of
+   * an item reads its file once), so it hides the warning itself.
+   */
+  let acceptedEpisodes = $state(false);
+  async function acceptEpisodes(): Promise<void> {
+    busy = true;
+    failure = undefined;
+    try {
+      await api.post(`/api/entries/${entry.id}/accept-episodes`);
+      acceptedEpisodes = true;
+    } catch (error) {
+      failure = error;
+    } finally {
+      busy = false;
+    }
+  }
+
   /** The file goes back to "To validate" with its candidate, the library's copy notwithstanding. */
   async function processAnyway(): Promise<void> {
     const settled: Settled = { id: entry.id, key: settleKey(entry), ignored: false };
@@ -361,7 +395,13 @@
   {#if duplicate}
     <section aria-labelledby="duplicate-title" class="duplicate">
       <h3 id="duplicate-title">{t('web.queue.duplicate.title')}</h3>
-      {#if duplicate.kind === 'other-version'}
+      {#if duplicate.replaces}
+        <p class="mono duplicate-path">{duplicate.path}</p>
+        <p class="alert alert-info" role="note">{t('web.queue.duplicate.replaces')}</p>
+        {#if !duplicate.replacedIsKept}
+          <p class="alert alert-danger" role="alert">{t('web.queue.duplicate.replaces-deletes')}</p>
+        {/if}
+      {:else if duplicate.kind === 'other-version'}
         <p class="alert alert-warn" role="note">{duplicateReason}</p>
       {:else}
         <p class="mono duplicate-path">{duplicate.path}</p>
@@ -384,7 +424,7 @@
         {#each entry.presentEpisodes as { file } (file)}<li>{file}</li>{/each}
       </ul>
       <div>
-        <Tip text={t('web.tip.ignore-present')}>
+        <Tip help text={t('web.tip.ignore-present')}>
           {#snippet children(describedby)}
             <button
               type="button"
@@ -430,7 +470,8 @@
             selected = candidate;
           }}
         />
-        {#if entry.limits.length > 0}
+        <!-- A full score has nothing to explain, whatever a criterion said (a known id lifts it). -->
+        {#if entry.limits.length > 0 && (entry.candidates[0]?.score ?? 0) < 100}
           <div class="alert alert-info unknown" role="status">
             <p>{t('web.queue.limits')}</p>
             <ul>
@@ -440,7 +481,7 @@
             </ul>
           </div>
         {/if}
-        {#if entry.unknownEpisodes.length > 0}
+        {#if entry.unknownEpisodes.length > 0 && !acceptedEpisodes}
           <div class="alert alert-warn unknown" role="status">
             <p>{t('web.queue.episode-unknown', { count: entry.unknownEpisodes.length })}</p>
             <ul>
@@ -452,8 +493,10 @@
                     <a
                       href={`https://www.themoviedb.org/tv/${entry.candidates[0].id.id}/season/${season}`}
                       target="_blank"
-                      rel="noopener noreferrer">{t('web.queue.season-link', { season })}</a
+                      rel="noopener noreferrer"
                     >
+                      {t('web.queue.season-link', { season })}
+                    </a>
                   {:else}
                     {t('web.queue.season-none')}
                   {/if}
@@ -464,6 +507,21 @@
                 </li>
               {/each}
             </ul>
+            <div class="accept">
+              <Tip help text={t('web.queue.episode-accept-hint')}>
+                {#snippet children(describedby)}
+                  <button
+                    type="button"
+                    class="btn"
+                    disabled={locked}
+                    aria-describedby={describedby}
+                    onclick={() => void acceptEpisodes()}
+                  >
+                    {t('web.queue.episode-accept')}
+                  </button>
+                {/snippet}
+              </Tip>
+            </div>
           </div>
         {/if}
       {:else}
@@ -556,12 +614,12 @@
 
   {#if present}
     <!-- Nothing to choose: the library holds the file. -->
-  {:else if entry.kind !== null && entry.destinationOptions.length === 0}
+  {:else if fitKind !== null && options.length === 0}
     <p class="alert alert-warn" role="note">
-      {t(`web.queue.library.none.${entry.kind}`)}
+      {t(`web.queue.library.none.${fitKind}`)}
       <Link href="/settings#libraries">{t('web.queue.library.none.link')}</Link>
     </p>
-  {:else if entry.destinationOptions.length > 0}
+  {:else if options.length > 0}
     <section aria-labelledby="library-title">
       <h3 id="library-title">{t('web.queue.library')}</h3>
       <select
@@ -570,7 +628,7 @@
         aria-labelledby="library-title"
         bind:value={library}
       >
-        {#each entry.destinationOptions as option (option.id)}
+        {#each options as option (option.id)}
           <option value={option.id}>{option.name}</option>
         {/each}
       </select>
@@ -592,7 +650,7 @@
 
   <footer>
     {#if present}
-      <Tip text={t('web.tip.ignore')}>
+      <Tip help text={t('web.tip.ignore')}>
         {#snippet children(describedby)}
           <button
             type="button"
@@ -605,7 +663,7 @@
           </button>
         {/snippet}
       </Tip>
-      <Tip text={t('web.tip.process')}>
+      <Tip help text={t('web.tip.process')}>
         {#snippet children(describedby)}
           <button
             type="button"
@@ -619,7 +677,7 @@
         {/snippet}
       </Tip>
     {:else}
-      <Tip text={asPlanned ? t('web.tip.transfer') : t('web.tip.validate')}>
+      <Tip help text={asPlanned ? t('web.tip.transfer') : t('web.tip.validate')}>
         {#snippet children(describedby)}
           <button
             type="button"
@@ -629,16 +687,20 @@
             onclick={() => void confirm()}
           >
             {locked
-              ? progress && progress.total > 1
-                ? t('web.queue.validating.progress', progress)
-                : t('web.queue.validating')
+              ? progress?.phase === 'saving'
+                ? t('web.queue.validating.saving')
+                : progress?.phase === 'files'
+                  ? t('web.queue.validating.files', progress)
+                  : progress && progress.total > 1
+                    ? t('web.queue.validating.progress', progress)
+                    : t('web.queue.validating')
               : asPlanned
                 ? t('web.queue.transfer')
                 : t('web.queue.validate')}
           </button>
         {/snippet}
       </Tip>
-      <Tip text={t('web.tip.ignore')}>
+      <Tip help text={t('web.tip.ignore')}>
         {#snippet children(describedby)}
           <button
             type="button"
@@ -687,6 +749,23 @@
 
   .names {
     opacity: 0.85;
+  }
+
+  .accept {
+    margin-top: 10px;
+  }
+
+  /* The grey outline of a plain button all but vanishes on the alert's tinted background. */
+  .accept .btn {
+    border-color: var(--warn);
+    color: var(--warn);
+    font-weight: 600;
+  }
+
+  /* The tint doubles under the pointer: no fixed text colour, which the light theme would lose. */
+  .accept .btn:hover:not(:disabled) {
+    background: var(--warn-bg);
+    color: var(--warn);
   }
 
   .unknown ul {

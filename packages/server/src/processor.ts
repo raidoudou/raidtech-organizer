@@ -22,7 +22,8 @@ import { RequestPool, SqliteHttpCache, tmdbFromEnv } from '@kinoshelf/provider-t
 import { CollectionStore } from './collections.js';
 import { ManualMatches, pathsOf, sameWork } from './manual-matches.js';
 import { IgnoredFiles } from './ignored-files.js';
-import type { Job, ProcessedJob } from './jobs.js';
+import { EpisodeAcks } from './episode-acks.js';
+import type { Job, LeftOutVideo, ProcessedJob } from './jobs.js';
 import {
   probePictureSize,
   probeTraits,
@@ -107,6 +108,9 @@ export function withTraitReader(
   };
 }
 
+/** Collections written in one transaction. */
+const RECORD_LOT = 200;
+
 export function createProcessor(
   deps: ProcessorDeps,
 ): (job: Job, signal?: AbortSignal) => Promise<ProcessedJob> {
@@ -152,6 +156,7 @@ async function process(
   // A scan of a whole source holds releases side by side; a path sent by hand (or by the watcher)
   // is one release itself.
   const splitReleases = library !== undefined && resolve(job.path) === resolve(library.source);
+  const leftOut: LeftOutVideo[] = [];
   // The videos set aside by hand stay out: a special no provider knows would wait again otherwise.
   const ignored = new IgnoredFiles(deps.database).paths();
   const found = await discoverVideos(
@@ -165,7 +170,10 @@ async function process(
       // A folder of the library read alone is parsed as it would be inside a scan of the source.
       ...(library && job.rescan && { parserRoot: library.source }),
       ...(deps.onUnreadable && { onUnreadable: deps.onUnreadable }),
-      ...(deps.onSkipped && { onSkipped: deps.onSkipped }),
+      onSkipped: (video) => {
+        leftOut.push({ file: video.displayPath, size: video.size, largest: video.largest });
+        deps.onSkipped?.(video);
+      },
       ...(signal && { signal }),
     },
   );
@@ -195,6 +203,7 @@ async function process(
     },
     ...(job.candidate && { forced: job.candidate }),
     remembered: (path) => manual.recall(path),
+    acceptedEpisodes: new EpisodeAcks(deps.database).acceptance(),
     ...(settings.threshold !== undefined && { matching: { threshold: settings.threshold } }),
     ...withSizeReader(deps),
     ...withTraitReader(deps, job.libraryId),
@@ -202,21 +211,35 @@ async function process(
     // What the owner decided for a movie outlives the provider's record, which a scan rewrites.
     collectionOverride: (candidate) => collections.override(job.libraryId, candidate.id.id),
   });
-  for (const entry of analysis.entries) {
-    if (entry.outcome.status === 'matched' && entry.outcome.best.candidate.kind === 'movie') {
-      collections.record(entry.outcome.best.candidate.id.id, entry.collection);
-    }
-    // A match corrected by hand holds for the next scans, as a validation does.
-    if (
-      job.candidate &&
-      entry.outcome.status === 'matched' &&
-      sameWork(entry.outcome.best.candidate, job.candidate)
-    ) {
-      manual.remember(pathsOf(entry.file.path, entry.item), job.candidate);
-    }
+  // One transaction per lot (each record was its own commit: thousands of them held the loop for
+  // a tenth of a second on a big library), the loop let through between two.
+  const recorded = analysis.entries.flatMap((entry) =>
+    entry.outcome.status === 'matched' && entry.outcome.best.candidate.kind === 'movie'
+      ? [{ id: entry.outcome.best.candidate.id.id, collection: entry.collection }]
+      : [],
+  );
+  for (let start = 0; start < recorded.length; start += RECORD_LOT) {
+    deps.database.transaction(() => {
+      for (const { id, collection } of recorded.slice(start, start + RECORD_LOT)) {
+        collections.record(id, collection);
+      }
+    })();
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  // A match corrected by hand holds for the next scans, as a validation does.
+  const corrected = job.candidate;
+  if (corrected) {
+    deps.database.transaction(() => {
+      for (const { outcome, file, item } of analysis.entries) {
+        if (outcome.status === 'matched' && sameWork(outcome.best.candidate, corrected)) {
+          manual.remember(pathsOf(file.path, item), corrected);
+        }
+      }
+    })();
   }
   return {
     analysis,
+    leftOut,
     settings: {
       profile: libraryProfile(library, deps.config),
       mode: settings.mode,
