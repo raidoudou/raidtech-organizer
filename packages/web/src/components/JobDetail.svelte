@@ -1,8 +1,9 @@
 <script lang="ts">
   import Link from './Link.svelte';
-  import { describeError } from '@kinoshelf/i18n';
+  import { describeError, formatBytes } from '@kinoshelf/i18n';
   import { api } from '../lib/api.js';
   import { messageOf } from '../lib/errors.js';
+  import { concerns } from '../lib/event-scope.js';
   import { resource } from '../lib/resource.svelte.js';
   import { locale, t } from '../lib/i18n.svelte.js';
   import {
@@ -34,10 +35,20 @@
   let resending = $state(false);
   let resendFailure = $state<unknown>(undefined);
 
+  const MOVING: ReadonlySet<string> = new Set(['queued', 'running']);
+  // The last read, for `accepts` (which cannot name `loaded`, whose type it would make circular).
+  let known: JobDetail | undefined;
   // The parent keys this component on the job, so `id` does not change during its life.
   const loaded = resource(
-    () => api.get<JobDetail>(`/api/jobs/${id}`),
+    async () => {
+      known = await api.get<JobDetail>(`/api/jobs/${id}`);
+      return known;
+    },
     ['jobs', 'history', 'ready', 'progress'],
+    // Only what is about this job, and its progress only while it can still move.
+    (topic, data) =>
+      concerns(data, { jobId: id }) &&
+      (topic !== 'progress' || known === undefined || MOVING.has(jobStatusOf(known))),
   );
   const job = $derived(loaded.value);
   const failure = $derived(loaded.failure);
@@ -113,7 +124,9 @@
           aria-label={t('web.history.job.transfer.label')}
         ></progress>
         <p class="muted">
-          {t('web.history.job.transfer', { done: transfer.done, total: transfer.total })}
+          {transfer.phase === 'library'
+            ? `${t('web.library.progress.library')} ${t('web.library.progress.library.count', { done: transfer.done, total: transfer.total })}`
+            : t('web.history.job.transfer', { done: transfer.done, total: transfer.total })}
         </p>
       </div>
     {/if}
@@ -141,6 +154,28 @@
         {/if}
       </section>
     {/each}
+
+    {#if job.leftOut.length > 0}
+      <section aria-labelledby="left-out-title-{job.id}">
+        <h3 id="left-out-title-{job.id}">
+          {t('web.history.job.left-out')} · {job.leftOut.length}
+        </h3>
+        <p class="muted">{t('web.history.job.left-out.hint')}</p>
+        <ul class="left-out">
+          {#each job.leftOut as video (video.file)}
+            <li>
+              <span class="mono">{video.file}</span>
+              <span class="muted">
+                {t('web.history.job.left-out.size', {
+                  size: formatBytes(video.size, locale.value),
+                  largest: formatBytes(video.largest, locale.value),
+                })}
+              </span>
+            </li>
+          {/each}
+        </ul>
+      </section>
+    {/if}
 
     {#if job.settings && roots}
       <section aria-labelledby="settings-title-{job.id}">
@@ -175,15 +210,17 @@
 
     {#if job.status === 'failed' || job.status === 'cancelled' || job.execution?.status === 'failed'}
       <footer>
-        <Tip text={t('web.history.job.resend.hint')}>
+        <Tip help text={t('web.history.job.resend.hint')}>
           {#snippet children(describedby)}
             <button
               type="button"
               class="btn btn-primary"
               disabled={resending}
               aria-describedby={describedby}
-              onclick={() => void resend()}>{t('web.history.job.resend')}</button
+              onclick={() => void resend()}
             >
+              {t('web.history.job.resend')}
+            </button>
           {/snippet}
         </Tip>
       </footer>
@@ -194,6 +231,20 @@
 {/if}
 
 <style>
+  .left-out {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: grid;
+    gap: var(--space-1, 0.25rem);
+  }
+  .left-out li {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 0.5rem;
+  }
+
   .transfer progress {
     width: 100%;
     accent-color: var(--accent);

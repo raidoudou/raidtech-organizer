@@ -4,10 +4,11 @@ import {
   groupOf,
   libraryBody,
   libraryForm,
+  newCriterion,
   type Library,
 } from '../src/lib/libraries.js';
 
-const lastScan = { jobId: 'j1', status: 'done' as const };
+const lastScan = { jobId: 'j1', status: 'done' as const, leftOut: 0 };
 const films: Library = {
   id: 'films',
   name: 'Films',
@@ -17,6 +18,7 @@ const films: Library = {
   naming: 'no-id',
   metadata: 'nfo',
   names: null,
+  replace: null,
   mode: null,
   threshold: 90,
   watch: false,
@@ -34,6 +36,7 @@ const arrivals: Library = {
   naming: null,
   metadata: null,
   names: null,
+  replace: null,
   mode: 'hardlink',
   threshold: null,
   watch: true,
@@ -106,6 +109,7 @@ describe('the library form', () => {
       naming: null,
       metadata: null,
       names: null,
+      replace: null,
       threshold: null,
       watch: false,
     });
@@ -198,5 +202,21 @@ describe('the library form', () => {
       });
       expect(libraryBody(libraryForm(arrivals), false)).not.toHaveProperty('names');
     });
+  });
+});
+
+describe('the replacement criteria of the form', () => {
+  it('sends them in order when enabled, and nothing to replace otherwise', () => {
+    const form = libraryForm(undefined, 'in-place');
+    form.source = '/films';
+    expect(libraryBody(form, false)).toMatchObject({ replace: null });
+    form.replace.enabled = true;
+    form.replace.criteria = [newCriterion('size'), newCriterion('resolution')];
+    form.replace.keep = false;
+    expect(libraryBody(form, false)).toMatchObject({
+      replace: { criteria: [{ by: 'size', prefer: 'larger' }, { by: 'resolution' }], keep: false },
+    });
+    form.replace.criteria = [];
+    expect(libraryBody(form, false)).toEqual({ invalid: 'replace' });
   });
 });

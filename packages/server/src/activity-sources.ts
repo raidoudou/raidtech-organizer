@@ -2,8 +2,10 @@ import type { Config } from '@kinoshelf/core';
 import type { ActivitySource, ActivityTask } from './activity.js';
 import type { ExecutionStore } from './executions.js';
 import type { JobStore } from './jobs.js';
+import type { LibraryPlanTasks } from './library-plan-tasks.js';
 import type { ProgressTracker } from './progress.js';
-import type { SendTasks } from './collection-tasks.js';
+import type { SendTasks, WriteTasks } from './collection-tasks.js';
+import type { NfoTasks } from './nfo-regenerate.js';
 import type { DatabaseTasks } from './database-tasks.js';
 import type { ImdbRatings } from './imdb-ratings.js';
 import type { ImdbNfoTasks } from './imdb-nfo.js';
@@ -117,6 +119,7 @@ export function transferSource(deps: {
                 id: `transfer:${executionId}`,
                 kind: 'transfer',
                 code: 'transfer',
+                params: { phase: progress.phase },
                 href: `/history/${execution.batchId ?? execution.jobId}`,
                 done: progress.done,
                 total: progress.total,
@@ -174,6 +177,7 @@ export function matchSource(matches: MatchTracker): ActivitySource {
           kind: 'match',
           code: 'match',
           status: state.status,
+          ...(state.status === 'running' && { params: { phase: `match-${state.phase}` } }),
           href: '/arrivals',
           ...(state.status === 'running' && {
             ...counted(state.done, state.total),
@@ -262,6 +266,66 @@ export function collectionSendSource(sends: SendTasks, config: () => Config): Ac
           current: send.current,
           href: `/libraries/${libraryId}?vue=collections`,
           error: send.error,
+        }),
+      ),
+  };
+}
+
+/** Changing the collection of movies: reading each, writing its NFO again. */
+export function collectionWriteSource(writes: WriteTasks, config: () => Config): ActivitySource {
+  return {
+    list: () =>
+      writes.all().map(([libraryId, write]) =>
+        task({
+          id: `write-collections:${libraryId}`,
+          kind: 'collection-write',
+          code: 'write-collections',
+          params: { name: nameOf(config(), libraryId, libraryId) },
+          status: write.status,
+          ...counted(write.done, write.total),
+          current: write.current,
+          href: `/libraries/${libraryId}?vue=collections`,
+          error: write.error,
+        }),
+      ),
+  };
+}
+
+/** Writing the NFO of a library again from what TMDB says today (or only checking what would change). */
+export function nfoRegenerateSource(nfo: NfoTasks, config: () => Config): ActivitySource {
+  return {
+    list: () =>
+      nfo.all().map(([libraryId, run]) =>
+        task({
+          id: `regenerate-nfo:${libraryId}`,
+          kind: 'nfo-regenerate',
+          code: run.dryRun ? 'regenerate-nfo-check' : 'regenerate-nfo',
+          params: { name: nameOf(config(), libraryId, libraryId) },
+          status: run.status,
+          ...counted(run.done, run.total),
+          current: run.current,
+          href: `/libraries/${libraryId}`,
+          error: run.error,
+        }),
+      ),
+  };
+}
+
+/** Organize, Complete and the version rename: planned again against the disk before they are shown or queued. */
+export function libraryPlanSource(plans: LibraryPlanTasks, config: () => Config): ActivitySource {
+  return {
+    list: () =>
+      plans.all().map(([libraryId, plan]) =>
+        task({
+          id: `plan-library:${libraryId}`,
+          kind: 'library-plan',
+          code: plan.dryRun ? 'plan-library-check' : 'plan-library',
+          params: { name: nameOf(config(), libraryId, libraryId) },
+          status: plan.status,
+          ...counted(plan.done, plan.total),
+          current: plan.current,
+          href: `/libraries/${libraryId}`,
+          error: plan.error,
         }),
       ),
   };

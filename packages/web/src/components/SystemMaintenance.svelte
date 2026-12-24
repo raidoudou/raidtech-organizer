@@ -2,17 +2,24 @@
   import { onDestroy } from 'svelte';
   import { api } from '../lib/api.js';
   import { messageOf } from '../lib/errors.js';
-  import { onTopics } from '../lib/events.svelte.js';
+  import { onTopicsGated } from '../lib/events.svelte.js';
   import { t } from '../lib/i18n.svelte.js';
-  import { libraryApi } from '../lib/libraries.js';
+  import { libraryApi, type Library } from '../lib/libraries.js';
   import type { TidyRequest, TidyTask } from '../lib/maintenance.js';
+  import type { Settings } from '../lib/settings.js';
   import { resource } from '../lib/resource.svelte.js';
   import MaintenanceActions from './MaintenanceActions.svelte';
   import MaintenanceLibrary from './MaintenanceLibrary.svelte';
+  import MaintenanceNfo from './MaintenanceNfo.svelte';
 
   // Only the libraries organized in place: an arrival folder is never tidied.
   const loaded = resource(() => libraryApi.list(), ['settings', 'ready']);
   const libraries = $derived((loaded.value ?? []).filter(({ type }) => type != null));
+
+  // A library writes metadata by its own choice, else the global one, else NFO and artwork.
+  const settings = resource(() => api.get<Settings>('/api/settings'), ['settings', 'ready']);
+  const writesMetadata = (library: Library): boolean =>
+    (library.metadata ?? settings.value?.processing.metadata ?? 'nfo') !== 'none';
 
   // One task per library, in the server's memory: a page opened after the click (or in another tab)
   // finds the bar of a task still running, and the report of one that ended.
@@ -30,11 +37,7 @@
   );
 
   // Only while a task goes on, so the scans' events do not make the page ask.
-  const stopProgress = onTopics(['progress'], () => {
-    if (watching) {
-      void tasks.reload();
-    }
-  });
+  const stopProgress = onTopicsGated(['progress'], () => (watching ? tasks.reload() : undefined));
   onDestroy(stopProgress);
 
   async function start(request: TidyRequest): Promise<void> {
@@ -53,6 +56,26 @@
 
   <MaintenanceActions />
 
+  <section class="block" aria-labelledby="maintenance-nfo">
+    <h2 id="maintenance-nfo">{t('web.nfo-regenerate.title')}</h2>
+    <p class="muted intro">
+      {t('web.nfo-regenerate.intro')}
+      {t('web.nfo-regenerate.library.intro')}
+    </p>
+    {#if loaded.value !== undefined}
+      {@const writing = libraries.filter((library) => writesMetadata(library))}
+      {#if writing.length === 0}
+        <p class="muted">{t('web.nfo-regenerate.none')}</p>
+      {:else}
+        <div class="nfo">
+          {#each writing as library (library.id)}
+            <MaintenanceNfo {library} />
+          {/each}
+        </div>
+      {/if}
+    {/if}
+  </section>
+
   <section class="block" aria-labelledby="maintenance-tidy">
     <h2 id="maintenance-tidy">{t('web.maintenance.tidy.title')}</h2>
     <p class="muted intro">{t('web.maintenance.intro')}</p>
@@ -70,7 +93,12 @@
       <p class="muted">{t('web.maintenance.none')}</p>
     {:else}
       {#each libraries as library (library.id)}
-        <MaintenanceLibrary {library} task={taskOf(library.id)} onstart={start} />
+        <MaintenanceLibrary
+          {library}
+          writesMetadata={writesMetadata(library)}
+          task={taskOf(library.id)}
+          onstart={start}
+        />
       {/each}
     {/if}
   </section>
@@ -100,5 +128,11 @@
 
   .intro {
     max-width: 70ch;
+  }
+
+  .nfo {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+    gap: 12px;
   }
 </style>

@@ -19,8 +19,9 @@ is waiting or running. Nothing is stored, so the library keeps what its last sca
 
 **Samples are left out.** A file named `sample` and anything in a `Sample` folder are skipped, and so is a
 video far smaller than the others in its folder (under 5 % of the largest and under 256 MiB: a trailer or a
-sample with a plain name). Every video skipped for its size is told in the [logs](3-system.md#logs) (component
-`scan`) and by `kinoshelf scan` and `process`, so nothing disappears silently. A folder with one video is
+sample with a plain name). Every video skipped for its size is told, so nothing disappears silently: the
+library page says how many the last scan left out and links to the job's page in the History, which lists
+them with their size; the [logs](3-system.md#logs) (component `scan`) and `kinoshelf scan` and `process` say it too. A folder with one video is
 never judged, and neither are loose files lying directly in an arrival folder.
 
 What the scan saw is kept as a **snapshot**: the lists read it, never the disk and never TMDB, so
@@ -77,12 +78,20 @@ A movie library lists movies; a series library reads as a **tree**: show, season
   episodes.
 - Filters, sort, open shows and seasons are in the address, so a link keeps them. Changing library
   resets them.
+- **Collapse all**, above the tree once a show or a season is open, folds them all. The show whose episode
+  is on display stays open.
 - **Organize…**, **Complete…** and **Add the version to the name…** work on the ticked lines (movies in a
   list, shows in the tree): a dry run lists what would move and what would be written, then you
   confirm. **Organize** renames and moves the files to organize, **Complete** writes the missing NFO and
   images, and **Add the version to the name** adds the picture size to a file already in its folder.
+  The preview is worked out when you open it, from the files as they are on the disk at that moment (a
+  subtitle added since the last scan is listed, a file moved by another tool is left out), so it can
+  take a moment on a long selection: the dialog says how many files are read, and the same work is
+  done again when you confirm. A work TMDB cannot give right now is left out and the others go on.
   A button stays grey when nothing in the selection can use it. Hover a button, or focus it with the
-  keyboard, to read what it does (a long press on a phone); Escape closes the tip.
+  keyboard, to read what it does; Escape closes the tip. On a phone or a tablet, a small **?** sits on the
+  corner of the main buttons: tap it to read the tip, tap it again or tap elsewhere to close it (a long
+  press on the button works too).
   When a filter lists more than the page loaded, **Select all N, even those not shown** takes every
   one under the filter.
 - Long lists load by themselves as you scroll to the end; a series library lists a release to validate
@@ -146,8 +155,42 @@ The lists show a movie or an episode **once**, whatever its number of files:
   has its own `<file>.nfo` (no player reads a shared one) and its own copy of the episode's
   thumbnail (`<file>-thumb.jpg`), since a player picks the one of the version being played.
   The page of an episode nonetheless shows **one** NFO status and **one** thumbnail for the episode:
-  **Generate the missing NFO** writes the absent ones for every version and never touches one that
+  **Complete…**, from the list, writes the absent ones for every version and never touches one that
   exists.
+
+## Replacing a file with a better one
+
+By default a better file that arrives is added beside the one the library holds, after you validate it.
+A movie or series library can instead **replace** it: in **Settings**, on the library, **Replacing files**,
+tick **Replace a file when a better one arrives** and order the criteria. The first one that tells the
+two files apart decides.
+
+| Criterion             | What wins                                                       |
+| --------------------- | --------------------------------------------------------------- |
+| **Higher resolution** | the larger picture size                                         |
+| **Better HDR**        | Dolby Vision, then HDR10+, HDR10, HLG, then no HDR (SDR)        |
+| **Video codec**       | the one you choose (AV1, HEVC or H.264) beats every other codec |
+| **File size**         | the larger or the smaller file, as you choose                   |
+
+A file is replaced only when **the library holds exactly one file** of the movie, or of exactly the same
+episodes, and the arriving one is better. It is then **Ready to transfer** in [Arrivals](1-web-ui.md#arrivals),
+which says which file it replaces; with automatic transfers on, it is replaced without asking. In every
+other case the file waits for you and nothing is replaced: a worse file, a tie, a deciding criterion that
+cannot be read from one of the two files, a work already held in **several versions**, or a file holding
+more or fewer episodes.
+
+**Put Higher resolution first** unless you mean otherwise: with another criterion ahead of it, a 1080p
+file can replace a 4K one. The settings warn about it.
+
+**Keep the replaced video** (ticked by default) moves it, without copying it, to the hidden
+`.kinoshelf-replaced` folder of the library, which holds the marker files that tell Plex, Jellyfin and
+Kodi to skip it. It goes on taking disk space until **Empty replaced/** removes it (see
+[System](3-system.md#maintenance)); until then, undoing the batch puts it back.
+
+With the box unticked, the replaced video is **deleted for good**. Unlike everything else Kinoshelf does,
+it cannot be brought back, by an undo or otherwise.
+
+In both cases its subtitles, NFO and thumbnail are set aside in `<config>/replaced/`.
 
 ## Metadata and artwork
 
@@ -166,12 +209,13 @@ when [that setting](5-output-options.md#imdb-ratings) is on and, for a movie, it
 
 ### Changing an image
 
-From the page of a movie or a show: **Change the image** replaces the poster, the background (fanart)
-or the logo with one of the images TMDB offers (in every language, sorted and filtered by language)
-or with an address of your own. From the page of an episode, the same changes its thumbnail, and
+From the page of a movie or a show: **Change the poster**, **Change the background** or **Change the logo**
+replaces the poster, the background (fanart) or the logo with one of the images TMDB offers (in every language, sorted and filtered by language)
+or with an address of your own. From the page of an episode, **Change the image** changes its thumbnail, and
 writes the one picture for every version of the episode.
 
-- JPEG and PNG only, in the format the profile writes (a poster is JPEG, a logo PNG); WebP is refused.
+- JPEG and PNG only, in the format the profile writes (a poster is JPEG, a logo PNG); WebP is refused. An
+  image over 20 MB is refused too, one already in the folder included.
 - An address is downloaded by the server (http or https, three redirections, 15 s, 20 MB) and
   previewed before it is saved. Addresses on your local network are refused unless
   **Allow image addresses on the local network** is ticked in the settings (`allowLocalImageUrls`).
@@ -191,7 +235,9 @@ In a movie library that writes NFO, a **collection** (a saga) exists for a playe
   TMDB collection, a custom name, or none. Your choice is kept apart and a scan never overrides it.
 - Changing it rewrites the NFO of the movie (every version), the one exception to "never
   overwritten": only if Kinoshelf wrote it and nobody touched it since; otherwise it is left and the
-  answer says so. The old NFO goes to `replaced/` and the batch can be undone.
+  answer says so. The old NFO goes to `replaced/` and the batch can be undone. Reading each movie from TMDB
+  and writing its NFO takes a while, so it runs in the background, with a bar in the activity panel, and
+  waits while an undo, a tidy-up or a run of IMDb ratings is rewriting files.
 - The **Collections** screen lists every collection with its movies (the parts the library lacks
   included, "2/3", sorted by year), and lets you **rename** an own collection on all its movies, and choose its
   **poster** and **background** (from TMDB, from one of its movies, or from an address). While none is
@@ -199,7 +245,7 @@ In a movie library that writes NFO, a **collection** (a saga) exists for a playe
   **Choose TMDB's images** keeps those previews as the choice of every collection that has none (nothing is
   sent until you use **Send pending images**).
 - A collection image is kept by Kinoshelf (in `<config>/collection-images/`), never in a movie's
-  folder. **Send** pushes the chosen images to Plex and Jellyfin (found by collection name). The state
+  folder. **Send to Plex** or **Send to Jellyfin** pushes the chosen images to Plex and Jellyfin (found by collection name). The state
   of each is `default`, `pending`, `sent`, `missing` (the server has no such collection yet: neither
   server creates one for a lone movie) or `error`. A `missing` image is tried again after each scan
-  and every 15 minutes. Kodi is out of scope.
+  of the library, and never on a timer: Kinoshelf is meant to be what changes the library. Kodi is out of scope.

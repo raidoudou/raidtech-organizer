@@ -52,7 +52,12 @@ const statusSchema = {
 } as const;
 
 /** What the watcher is doing, and the manual "check now" for when a person knows better. */
-export function registerWatchRoutes(api: FastifyInstance, watcher: FolderWatcher): void {
+export function registerWatchRoutes(
+  api: FastifyInstance,
+  watcher: FolderWatcher,
+  /** Starts, without waiting for it, the check of the waiting files against the disk. */
+  sweepGone: () => void,
+): void {
   api.get(
     '/api/watch',
     {
@@ -73,12 +78,14 @@ export function registerWatchRoutes(api: FastifyInstance, watcher: FolderWatcher
           'Submits what is there without waiting for it to settle: whoever asks knows it is ' +
           'complete. A file still carrying a download suffix (`.part`, `.!qB`) is left alone. ' +
           'With `all`, starts over: every file is analysed again, except those a job is working ' +
-          'on or that already wait in the arrivals (the libraries were emptied, say). ' +
-          'Arrival folders that are not watched are looked at too. ' +
+          'on or that already wait in the arrivals (the libraries were emptied, say), and the ' +
+          'waiting files that are no longer on the disk are set aside, in the background. ' +
+          'Arrival folders that are not watched are looked at too; `source`, the id of an arrival ' +
+          'folder, looks at that one alone. ' +
           '409 `watch.not-configured` when there is no arrival folder nor watched library.',
         body: {
           type: ['object', 'null'],
-          properties: { all: { type: 'boolean' } },
+          properties: { all: { type: 'boolean' }, source: { type: 'string' } },
           additionalProperties: false,
         },
         response: {
@@ -99,8 +106,15 @@ export function registerWatchRoutes(api: FastifyInstance, watcher: FolderWatcher
       if (!watcher.status().scannable) {
         throw new ApiError(409, 'watch.not-configured');
       }
-      const body = request.body as { all?: boolean } | null | undefined;
-      return await watcher.scan({ force: true, all: body?.all === true });
+      const body = request.body as { all?: boolean; source?: string } | null | undefined;
+      if (body?.all === true) {
+        sweepGone();
+      }
+      return await watcher.scan({
+        force: true,
+        all: body?.all === true,
+        ...(body?.source !== undefined && { source: body.source }),
+      });
     },
   );
 }

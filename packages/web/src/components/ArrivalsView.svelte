@@ -8,6 +8,7 @@
   import { router } from '../lib/router.svelte.js';
   import { validations } from '../lib/validations.svelte.js';
   import { oneOf } from '../lib/routes.js';
+  import { affectsArrivals, concerns } from '../lib/event-scope.js';
   import {
     QUEUE_CHIP,
     STATUS_LABEL,
@@ -41,25 +42,47 @@
   let releases = $state(PAGE);
   // In the URL (`?state=review`), like the libraries' filter.
   const filter = $derived<Filter>(oneOf(router.query.get('state'), FILTERS) ?? 'all');
-  let shown = untrack(() => filter);
+  // The arrival folder listed (`?source=<id>`), all of them when absent. Only meaningful with
+  // several folders, which is the only time the choice is offered.
+  const source = $derived(router.query.get('source') ?? '');
+  let shown = untrack(() => `${filter}|${source}`);
   $effect(() => {
-    const current = filter;
+    const current = `${filter}|${source}`;
     if (current !== shown) {
       shown = current;
       releases = PAGE;
       untrack(() => void load());
     }
   });
+  // An event about another arrival folder, or about a library organized in place, changes nothing here.
+  const listed = (_topic: unknown, data: unknown): boolean =>
+    affectsArrivals(data) && (source === '' || concerns(data, { folderId: source }));
+  const sourceParam = $derived(source === '' ? '' : `&source=${encodeURIComponent(source)}`);
   // A slow answer (the other filter's, or an older event's) is dropped by the resource's ticket.
-  const loaded = resource(() => {
-    const state = filter === 'all' ? '' : `&state=${filter}`;
-    return readArrivals(releases, (limit, offset) =>
-      api.get<ArrivalPage>(`/api/arrivals?limit=${limit}&offset=${offset}${state}`),
-    );
-  }, ['arrivals', 'jobs', 'settings', 'ready']);
+  const loaded = resource(
+    () => {
+      const state = filter === 'all' ? '' : `&state=${filter}`;
+      return readArrivals(releases, (limit, offset) =>
+        api.get<ArrivalPage>(`/api/arrivals?limit=${limit}&offset=${offset}${state}${sourceParam}`),
+      );
+    },
+    ['arrivals', 'jobs', 'settings', 'ready'],
+    listed,
+  );
   const page = $derived(loaded.value);
   const failure = $derived(loaded.failure);
   const load = loaded.reload;
+  // A link to a folder that is gone (or to the only one left) would list nothing, with no way
+  // to see why: back to every folder.
+  $effect(() => {
+    if (
+      page &&
+      source !== '' &&
+      !(page.sources.length > 1 && page.sources.some(({ id }) => id === source))
+    ) {
+      router.setQuery({ source: undefined });
+    }
+  });
 
   let chosen = $state<string | undefined>(undefined);
   let notice = $state<string | undefined>(undefined);
@@ -101,7 +124,9 @@
         ? ready
         : (
             await readArrivals(MAX_SELECTION, (limit, offset) =>
-              api.get<ArrivalPage>(`/api/arrivals?limit=${limit}&offset=${offset}&state=ready`),
+              api.get<ArrivalPage>(
+                `/api/arrivals?limit=${limit}&offset=${offset}&state=ready${sourceParam}`,
+              ),
             )
           ).items.filter(({ state }) => state === 'ready');
       // A file being validated is held by that validation: asking for it too would be refused.
@@ -154,7 +179,9 @@
       ? t('web.arrivals.ignored.held', { ignored, held })
       : t('web.arrivals.ignored', { ignored });
 
-  async function ignoreMany(body: { ids: string[] } | { state: ArrivalState }): Promise<void> {
+  async function ignoreMany(
+    body: { ids: string[] } | { state: ArrivalState; source?: string },
+  ): Promise<void> {
     acting = true;
     try {
       const result = await api.post<{ ignored: number; held: number }>('/api/entries/ignore', body);
@@ -208,7 +235,10 @@
   async function checkNow(all = false): Promise<void> {
     checking = true;
     try {
-      const { submitted, pending } = await api.post<WatchScan>('/api/watch/scan', { all });
+      const { submitted, pending } = await api.post<WatchScan>('/api/watch/scan', {
+        all,
+        ...(source !== '' && { source }),
+      });
       notice = t('web.arrivals.check.done', { submitted, pending });
       loaded.failure = undefined;
     } catch (error) {
@@ -223,7 +253,7 @@
   async function detect(): Promise<void> {
     detecting = true;
     try {
-      const count = await detectPresent(libraryApi);
+      const count = await detectPresent(libraryApi, source === '' ? undefined : source);
       notice = t(count === 0 ? 'web.arrivals.detect.none' : 'web.arrivals.detect.done', { count });
       loaded.failure = undefined;
     } catch (error) {
@@ -233,7 +263,7 @@
     }
   }
 
-  refetchOn(['arrivals', 'jobs', 'settings', 'ready'], () => void loadWatch());
+  refetchOn(['arrivals', 'jobs', 'settings', 'ready'], () => loadWatch(), 150, listed);
 
   const sourceName = (arrival: Arrival): string | undefined =>
     page?.sources.find(({ id }) => id === arrival.sourceId)?.name;
@@ -257,11 +287,11 @@
 {#snippet held(lead: Arrival)}
   {#if lead.duplicate && (lead.state === 'present' || (lead.state === 'review' && lead.duplicate.kind === 'other-version'))}
     <span class="meta">
-      <span class="muted"
-        >{t(lead.state === 'present' ? 'web.arrivals.in-library' : 'web.arrivals.other-version', {
+      <span class="muted">
+        {t(lead.state === 'present' ? 'web.arrivals.in-library' : 'web.arrivals.other-version', {
           library: lead.duplicate.libraryName,
-        })}</span
-      >
+        })}
+      </span>
       <span class="mono">{truncateMiddle(lead.duplicate.file)}</span>
     </span>
   {/if}
@@ -271,41 +301,66 @@
   <div class="intro">
     <p class="muted">{t('web.arrivals.intro')}</p>
     <div class="actions">
-      <Tip text={watch?.scannable ? undefined : t('web.arrivals.check.none')}>
+      <Tip help text={watch?.scannable ? undefined : t('web.arrivals.check.none')}>
         {#snippet children(describedby)}
           <button
             type="button"
             class="btn"
             disabled={!watch?.scannable || checking}
             aria-describedby={describedby}
-            onclick={() => void checkNow()}>{t('web.arrivals.check')}</button
+            onclick={() => void checkNow()}
           >
+            {t('web.arrivals.check')}
+          </button>
         {/snippet}
       </Tip>
-      <Tip text={t('web.arrivals.recheck.hint')}>
+      <Tip help text={t('web.arrivals.recheck.hint')}>
         {#snippet children(describedby)}
           <button
             type="button"
             class="btn"
             disabled={!watch?.scannable || checking}
             aria-describedby={describedby}
-            onclick={() => void checkNow(true)}>{t('web.arrivals.recheck')}</button
+            onclick={() => void checkNow(true)}
           >
+            {t('web.arrivals.recheck')}
+          </button>
         {/snippet}
       </Tip>
-      <Tip text={t('web.arrivals.detect.hint')}>
+      <Tip help text={t('web.arrivals.detect.hint')}>
         {#snippet children(describedby)}
           <button
             type="button"
             class="btn"
             disabled={detecting}
             aria-describedby={describedby}
-            onclick={() => void detect()}>{t('web.arrivals.detect')}</button
+            onclick={() => void detect()}
           >
+            {t('web.arrivals.detect')}
+          </button>
         {/snippet}
       </Tip>
     </div>
   </div>
+
+  {#if page && page.sources.length > 1}
+    <div class="source">
+      <label for="arrivals-source">{t('web.arrivals.source.label')}</label>
+      <select
+        id="arrivals-source"
+        class="input"
+        value={source}
+        onchange={(event) => {
+          router.setQuery({ source: event.currentTarget.value || undefined });
+        }}
+      >
+        <option value="">{t('web.arrivals.source.all')}</option>
+        {#each page.sources as option (option.id)}
+          <option value={option.id}>{option.name}</option>
+        {/each}
+      </select>
+    </div>
+  {/if}
 
   <div class="filters" role="group" aria-label={t('web.arrivals.filter.label')}>
     {#each FILTERS as option (option)}
@@ -316,9 +371,10 @@
         onclick={() => {
           router.setQuery({ state: option === 'all' ? undefined : option });
         }}
-        >{t(`web.arrivals.filter.${option}`)}{#if option !== 'all' && page}
-          <span class="count">{page.counts[option]}</span>{/if}</button
       >
+        {t(`web.arrivals.filter.${option}`)}{#if option !== 'all' && page}
+          <span class="count">{page.counts[option]}</span>{/if}
+      </button>
     {/each}
   </div>
 
@@ -329,12 +385,13 @@
         class="btn btn-primary"
         disabled={starting}
         onclick={() => void transferAll()}
-        >{starting
+      >
+        {starting
           ? t('web.arrivals.transfer-all.running')
           : whole
             ? t('web.arrivals.transfer-all', { count: ready.length })
-            : t('web.arrivals.transfer-all.any')}</button
-      >
+            : t('web.arrivals.transfer-all.any')}
+      </button>
     </div>
   {/if}
 
@@ -346,8 +403,10 @@
         disabled={acting}
         onclick={() => {
           confirmingPresent = true;
-        }}>{t('web.arrivals.ignore-present', { count: presentCount })}</button
+        }}
       >
+        {t('web.arrivals.ignore-present', { count: presentCount })}
+      </button>
     </div>
   {/if}
 
@@ -360,7 +419,7 @@
       onclose={() => {
         confirmingPresent = false;
       }}
-      onconfirm={() => void ignoreMany({ state: 'present' })}
+      onconfirm={() => void ignoreMany({ state: 'present', ...(source !== '' && { source }) })}
     />
   {/if}
 
@@ -408,23 +467,26 @@
                   <span class="mono release">{group.name}</span>
                   <span class="meta">
                     {#if validations.anyRunning(group.files.map((f) => f.id))}<span
-                        class="chip chip-neutral">{t('web.queue.validating')}</span
-                      >{:else if validations.firstFailure(group.files.map((f) => f.id))}<span
+                        class="chip chip-neutral"
+                      >
+                        {t('web.queue.validating')}
+                      </span>{:else if validations.firstFailure(group.files.map((f) => f.id))}<span
                         class="chip chip-danger"
                         role="alert"
-                        >{messageOf(
+                      >
+                        {messageOf(
                           t,
                           validations.firstFailure(group.files.map((f) => f.id))?.error,
-                        )}</span
-                      >{:else}<span class="chip {QUEUE_CHIP[status]}"
-                        >{t(STATUS_LABEL[status])}</span
-                      >{/if}
-                    {#if group.files.length > 1}<span class="muted"
-                        >{t('web.arrivals.files', { count: group.files.length })}</span
-                      >{/if}
-                    {#if sourceName(lead)}<span class="muted"
-                        >{t('web.arrivals.from', { source: sourceName(lead) ?? '' })}</span
-                      >{/if}
+                        )}
+                      </span>{:else}<span class="chip {QUEUE_CHIP[status]}">
+                        {t(STATUS_LABEL[status])}
+                      </span>{/if}
+                    {#if group.files.length > 1}<span class="muted">
+                        {t('web.arrivals.files', { count: group.files.length })}
+                      </span>{/if}
+                    {#if sourceName(lead)}<span class="muted">
+                        {t('web.arrivals.from', { source: sourceName(lead) ?? '' })}
+                      </span>{/if}
                   </span>
                   {@render held(lead)}
                 </button>
@@ -455,12 +517,12 @@
                           <span class="meta">
                             <span class="chip chip-neutral">{t('web.arrivals.detached')}</span>
                             <span class="chip {QUEUE_CHIP[status]}">{t(STATUS_LABEL[status])}</span>
-                            {#if other.files.length > 1}<span class="muted"
-                                >{t('web.arrivals.files', { count: other.files.length })}</span
-                              >{/if}
-                            <span class="muted"
-                              >{t('web.arrivals.detached.from', { release: group.name })}</span
-                            >
+                            {#if other.files.length > 1}<span class="muted">
+                                {t('web.arrivals.files', { count: other.files.length })}
+                              </span>{/if}
+                            <span class="muted">
+                              {t('web.arrivals.detached.from', { release: group.name })}
+                            </span>
                           </span>
                           {@render held(arrival)}
                         </button>
@@ -482,8 +544,10 @@
                 onclick={() => {
                   releases += PAGE;
                   void load();
-                }}>{t('web.library.more', { shown: page.items.length, total: page.total })}</button
+                }}
               >
+                {t('web.library.more', { shown: page.items.length, total: page.total })}
+              </button>
             {/key}
           </li>
         {/if}
@@ -539,6 +603,12 @@
     gap: 8px;
     /* Pushed right beside the text; on a line of its own it starts at the left, like the filters. */
     margin-left: auto;
+  }
+
+  .source {
+    display: flex;
+    align-items: center;
+    gap: 8px;
   }
 
   .filters {

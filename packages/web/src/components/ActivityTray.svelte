@@ -93,8 +93,10 @@
                     ids.forEach((id) => {
                       activity.dismiss(id);
                     });
-                  }}>×</button
+                  }}
                 >
+                  ×
+                </button>
               {/if}
             </div>
             {#if task.status === 'running'}
@@ -128,8 +130,10 @@
                 type="button"
                 class="btn"
                 disabled={cancelling.has(jobId)}
-                onclick={() => void cancel(jobId)}>{t('web.activity.cancel')}</button
+                onclick={() => void cancel(jobId)}
               >
+                {t('web.activity.cancel')}
+              </button>
             {/if}
           </li>
         {/each}
@@ -143,7 +147,8 @@
     position: fixed;
     right: 16px;
     bottom: 16px;
-    z-index: 20;
+    /* Above the back-to-top button, which gives way to it on a phone. */
+    z-index: 21;
     display: flex;
     flex-direction: column;
     align-items: stretch;

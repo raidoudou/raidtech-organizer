@@ -42,9 +42,27 @@ describe('ProgressTracker', () => {
     const tracker = new ProgressTracker(() => undefined);
     expect(tracker.runningTransfer()).toBeUndefined();
     tracker.startTransfer('e', 40);
-    expect(tracker.transferOf('e')).toEqual({ done: 0, total: 40, current: null });
+    expect(tracker.transferOf('e')).toEqual({
+      phase: 'files',
+      done: 0,
+      total: 40,
+      current: null,
+    });
     tracker.transferred('e', 12, 'a/b.mkv');
-    expect(tracker.runningTransfer()).toEqual({ done: 12, total: 40, current: 'a/b.mkv' });
+    expect(tracker.runningTransfer()).toEqual({
+      phase: 'files',
+      done: 12,
+      total: 40,
+      current: 'a/b.mkv',
+    });
+    // The files are settled: the library's rows are being written, with a count of their own.
+    tracker.writing('e', 200, 245);
+    expect(tracker.transferOf('e')).toEqual({
+      phase: 'library',
+      done: 200,
+      total: 245,
+      current: null,
+    });
     tracker.finishTransfer('e');
     expect(tracker.transferOf('e')).toBeUndefined();
     // A late report of a finished transfer is ignored, not resurrected.
@@ -65,6 +83,45 @@ describe('ProgressTracker', () => {
     expect(tracker.of('j')?.idleSeconds).toBe(0);
   });
 
+  it('adds up the scopes of a burst, and says everything when one of them has none', () => {
+    vi.useFakeTimers();
+    const notify = vi.fn();
+    const tracker = new ProgressTracker(notify, () => Date.now());
+    tracker.start('a');
+    expect(notify).toHaveBeenLastCalledWith({ jobIds: ['a'] });
+    tracker.start('b');
+    tracker.found('a', 3);
+    tracker.announce({ entryIds: ['e'] });
+    vi.advanceTimersByTime(NOTIFY_INTERVAL_MS);
+    expect(notify).toHaveBeenLastCalledWith({ jobIds: ['b', 'a'], entryIds: ['e'] });
+    tracker.found('a', 4);
+    tracker.announce();
+    vi.advanceTimersByTime(NOTIFY_INTERVAL_MS);
+    expect(notify).toHaveBeenLastCalledWith(undefined);
+  });
+
+  it('tells a scope that only names libraries or arrival folders, which a page waits for', () => {
+    vi.useFakeTimers();
+    const notify = vi.fn();
+    const tracker = new ProgressTracker(notify, () => Date.now());
+    tracker.start('a');
+    vi.advanceTimersByTime(NOTIFY_INTERVAL_MS);
+    notify.mockClear();
+
+    // At once (the interval is over), then inside the interval of the one before.
+    tracker.announce({ libraryIds: ['films'] });
+    expect(notify).toHaveBeenLastCalledWith({ libraryIds: ['films'] });
+    tracker.announce({ libraryIds: ['series'], folderIds: ['inbox'] });
+    tracker.announce({ libraryIds: ['films'] });
+    expect(notify).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(NOTIFY_INTERVAL_MS);
+    expect(notify).toHaveBeenCalledTimes(2);
+    expect(notify).toHaveBeenLastCalledWith({
+      libraryIds: ['series', 'films'],
+      folderIds: ['inbox'],
+    });
+  });
+
   it('tells the clients at once, then at most twice a second', () => {
     vi.useFakeTimers();
     const notify = vi.fn();
@@ -80,6 +137,26 @@ describe('ProgressTracker', () => {
     expect(notify).toHaveBeenCalledTimes(2);
     vi.advanceTimersByTime(10 * NOTIFY_INTERVAL_MS);
     expect(notify).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('ProgressTracker, timers', () => {
+  it('never tells "everything" for a timer that found nothing left to say', () => {
+    vi.useFakeTimers();
+    const notify = vi.fn();
+    const tracker = new ProgressTracker(notify, () => Date.now());
+    tracker.start('j');
+    // Inside the interval: a timer is planned for the end of it.
+    vi.advanceTimersByTime(100);
+    tracker.found('j', 1);
+    // The interval ends by the clock before the timer fires: this change is told at once.
+    vi.setSystemTime(Date.now() + NOTIFY_INTERVAL_MS);
+    tracker.found('j', 2);
+    vi.advanceTimersByTime(10 * NOTIFY_INTERVAL_MS);
+    expect(notify.mock.calls.map((call: unknown[]) => call[0])).toEqual([
+      { jobIds: ['j'] },
+      { jobIds: ['j'] },
+    ]);
   });
 });
 

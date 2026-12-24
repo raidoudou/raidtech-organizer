@@ -2,6 +2,7 @@
 // (`api-schema.d.ts`, generated from the server's schemas). A field that changes or goes missing
 // on the server side breaks `svelte-check` here instead of a page at run time. Nothing is
 // exported or run.
+import type { PlanTask } from './library-plan.js';
 import type { paths } from './api-schema.js';
 import type { Arrival, ArrivalPage, Preview } from './arrivals.js';
 import type { Activity, BatchDetail, JobDetail, UndoTask } from './history.js';
@@ -12,7 +13,15 @@ import type { Settings } from './settings.js';
 import type { Library } from './libraries.js';
 import type { LogPage } from './logs.js';
 import type { ActivityTask } from './activity.js';
-import type { ItemDetail, ItemsPage, RunReport, Show, ShowDetail } from './library-items.js';
+import type {
+  ImagesPresent,
+  ItemDetail,
+  ItemFiles,
+  ItemPresence,
+  ItemsPage,
+  Show,
+  ShowDetail,
+} from './library-items.js';
 
 type Json<R> = R extends { content: { 'application/json': infer B } } ? B : never;
 /** The 200 body of `GET path`. */
@@ -46,6 +55,9 @@ export type Contract = [
   Expect<Fits<Got<'/api/libraries/{id}/items/{itemId}'>, ItemDetail>>,
   Expect<Fits<Got<'/api/libraries/{id}/shows'>['items'][number], Show>>,
   Expect<Fits<Got<'/api/libraries/{id}/shows/{tmdbId}'>, ShowDetail>>,
+  Expect<Fits<Got<'/api/libraries/{id}/items/{itemId}/files'>, ItemFiles>>,
+  Expect<Fits<Got<'/api/libraries/{id}/items/{itemId}/presence'>, ItemPresence>>,
+  Expect<Fits<Got<'/api/libraries/{id}/shows/{tmdbId}/presence'>['images'], ImagesPresent | null>>,
   Expect<Fits<Got<'/api/libraries/{id}/items/{itemId}/images'>, ImageListing>>,
   Expect<Fits<Got<'/api/libraries/{id}/shows/{tmdbId}/images'>, ImageListing>>,
   Expect<Fits<Posted<'/api/libraries/{id}/items/{itemId}/images/preview', 200>, AddressPreview>>,
@@ -53,7 +65,8 @@ export type Contract = [
   Expect<Fits<Got<'/api/logs'>, LogPage>>,
   Expect<Fits<Got<'/api/batches/{id}'>, BatchDetail>>,
   Expect<Fits<Got<'/api/batches/{id}/undo'>['undo'], UndoTask | null>>,
-  Expect<Fits<Posted<'/api/libraries/{id}/execute', 200>, RunReport>>,
+  Expect<Fits<Posted<'/api/libraries/{id}/execute', 202>, PlanTask>>,
+  Expect<Fits<Got<'/api/libraries/{id}/execute'>['task'], PlanTask | null>>,
   Expect<Fits<Posted<'/api/entries/{id}/preview', 200>, Preview>>,
   Expect<Fits<Posted<'/api/batches/{id}/undo', 202>, UndoTask>>,
   Expect<Fits<Got<'/api/maintenance'>, MaintenanceFigures>>,

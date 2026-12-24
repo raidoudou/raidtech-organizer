@@ -5,7 +5,7 @@
   import { api } from '../lib/api.js';
   import { copyText } from '../lib/clipboard.js';
   import { messageOf } from '../lib/errors.js';
-  import { onTopics } from '../lib/events.svelte.js';
+  import { onTopicsGated } from '../lib/events.svelte.js';
   import { formatDate } from '../lib/history.js';
   import { locale, t } from '../lib/i18n.svelte.js';
   import {
@@ -14,6 +14,7 @@
     LOG_COMPONENTS,
     LOG_LEVELS,
     NO_FILTERS,
+    PAGE_SIZES,
     PERIODS,
     detailOf,
     formatFull,
@@ -37,7 +38,9 @@
     q: router.query.get('q') ?? '',
     period: oneOf(router.query.get('period'), PERIODS) ?? NO_FILTERS.period,
   });
-  const query = $derived(logsQuery(filters));
+  // How many lines a page holds; 25 is left out of the URL.
+  const pageSize = $derived(Number(oneOf(router.query.get('size'), PAGE_SIZES) ?? PAGE_SIZES[0]));
+  const query = $derived(logsQuery(filters, { limit: pageSize }));
 
   let page = $state<LogPage | undefined>(undefined);
   let failure = $state<unknown>(undefined);
@@ -50,6 +53,7 @@
   // What is typed, until the pause that sends it to the URL; the URL's value when it changes.
   let draft = $derived(filters.q);
   let latest = 0;
+  let loadingOlder = $state(false);
 
   // Each read carries a ticket: a slow answer never replaces a fresher one.
   async function load(text: string): Promise<void> {
@@ -65,6 +69,32 @@
       if (ticket === latest) {
         failure = error;
       }
+    }
+  }
+
+  /** The next page of older lines, added under the list; following stops so the list holds still. */
+  async function loadOlder(): Promise<void> {
+    const current = page;
+    const oldest = current?.entries.at(-1);
+    if (current === undefined || oldest === undefined || loadingOlder) {
+      return;
+    }
+    follow = false;
+    loadingOlder = true;
+    const ticket = latest;
+    try {
+      const read = await api.get<LogPage>(
+        `/api/logs${logsQuery(filters, { limit: pageSize, before: oldest.seq })}`,
+      );
+      if (ticket === latest) {
+        page = { ...current, entries: [...current.entries, ...read.entries], older: read.older };
+      }
+    } catch (error) {
+      if (ticket === latest) {
+        failure = error;
+      }
+    } finally {
+      loadingOlder = false;
     }
   }
 
@@ -90,13 +120,9 @@
   });
 
   $effect(() =>
-    onTopics(['logs', 'ready'], () => {
-      if (follow || page === undefined) {
-        void load(query);
-      } else {
-        void countNewer();
-      }
-    }),
+    onTopicsGated(['logs', 'ready'], () =>
+      follow || page === undefined ? load(query) : countNewer(),
+    ),
   );
 
   // The search is typed freely and reaches the URL (and the server) once typing pauses.
@@ -233,6 +259,22 @@
         {/each}
       </select>
     </div>
+    <div class="field">
+      <label for="log-size">{t('web.logs.size')}</label>
+      <select
+        id="log-size"
+        class="input"
+        value={String(pageSize)}
+        onchange={(event) => {
+          const size = oneOf(event.currentTarget.value, PAGE_SIZES);
+          router.setQuery({ size: size === PAGE_SIZES[0] ? undefined : size });
+        }}
+      >
+        {#each PAGE_SIZES as size (size)}
+          <option value={size}>{size}</option>
+        {/each}
+      </select>
+    </div>
   </div>
 
   <div class="actions">
@@ -249,7 +291,11 @@
       {t('web.logs.follow')}
     </label>
     {#if page}
-      <span class="muted" role="status">{t('web.logs.shown', { count: page.entries.length })}</span>
+      <span class="muted" role="status">
+        {page.older > 0
+          ? t('web.logs.shown-of', { count: page.entries.length, total: page.total })
+          : t('web.logs.shown', { count: page.entries.length })}
+      </span>
     {/if}
     <a class="btn download" href="/api/logs/download" download="kinoshelf.log">
       {t('web.logs.download')}
@@ -307,11 +353,11 @@
                     </span>
                   {/snippet}
                 </Tip>
-                <span class="level"
-                  ><span class="chip {LEVEL_CHIP[entry.level]}"
-                    >{t(`web.logs.chip.${entry.level}`)}</span
-                  ></span
-                >
+                <span class="level">
+                  <span class="chip {LEVEL_CHIP[entry.level]}">
+                    {t(`web.logs.chip.${entry.level}`)}
+                  </span>
+                </span>
                 <span class="component muted">{entry.component}</span>
                 <span class="message">{entry.message}</span>
                 <Chevron {open} />
@@ -343,6 +389,16 @@
             </li>
           {/each}
         </ul>
+        {#if page.older > 0}
+          <button
+            type="button"
+            class="older"
+            disabled={loadingOlder}
+            onclick={() => void loadOlder()}
+          >
+            {t('web.logs.older', { count: Math.min(page.older, pageSize) })}
+          </button>
+        {/if}
       {/if}
     </div>
 
@@ -492,6 +548,16 @@
     border: 0;
     border-bottom: 1px solid var(--border);
     background: var(--info-bg);
+    color: var(--info);
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .older {
+    min-height: 44px;
+    border: 0;
+    border-top: 1px solid var(--border);
+    background: transparent;
     color: var(--info);
     font-weight: 600;
     cursor: pointer;

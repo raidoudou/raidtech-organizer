@@ -91,7 +91,7 @@
 </script>
 
 {#if path !== undefined}
-  <Tip text={t('web.library.rematch.hint')}>
+  <Tip help text={t('web.library.rematch.hint')}>
     {#snippet children(describedby)}
       <button
         type="button"
@@ -99,8 +99,10 @@
         aria-describedby={describedby}
         onclick={() => {
           open = true;
-        }}>{t('web.library.rematch')}</button
+        }}
       >
+        {t('web.library.rematch')}
+      </button>
     {/snippet}
   </Tip>
   {#if open}

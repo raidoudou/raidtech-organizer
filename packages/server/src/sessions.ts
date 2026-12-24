@@ -6,25 +6,69 @@ export const SESSION_COOKIE = 'kinoshelf_session';
 /** A session of the UI lasts a week; using it does not extend it, so a stolen cookie ages out. */
 export const SESSION_TTL_MS = 7 * 86_400_000;
 
-const hash = (token: string): string => createHash('sha256').update(token).digest('hex');
+/** The only account there is for now: the owner's, made by the migration. */
+export const OWNER_ACCOUNT_ID = 1;
+
+/** How the session was opened: with the API key, or through an identity provider. */
+export type SessionMethod = 'key' | 'oidc';
+
+export interface SessionOwner {
+  accountId: number;
+  method: SessionMethod;
+}
+
+/** What the table keeps of a token: only this is ever stored, or compared. */
+export const hash = (token: string): string => createHash('sha256').update(token).digest('hex');
 
 /** Opens a session and returns its token, which only the browser's cookie ever holds. */
-export function createSession(database: Database, now = new Date()): string {
+export function createSession(
+  database: Database,
+  { accountId, method }: SessionOwner,
+  now = new Date(),
+): string {
   const token = randomBytes(32).toString('base64url');
   database
-    .prepare('INSERT INTO sessions (hash, created_at, expires_at) VALUES (?, ?, ?)')
-    .run(hash(token), now.toISOString(), new Date(now.getTime() + SESSION_TTL_MS).toISOString());
-  // Expired rows are only ever read through `isValidSession`; sweeping here keeps the table small.
+    .prepare(
+      'INSERT INTO sessions (hash, created_at, expires_at, account_id, method) VALUES (?, ?, ?, ?, ?)',
+    )
+    .run(
+      hash(token),
+      now.toISOString(),
+      new Date(now.getTime() + SESSION_TTL_MS).toISOString(),
+      accountId,
+      method,
+    );
+  // Expired rows are only ever read through `sessionOf`; sweeping here keeps the table small.
   database.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(now.toISOString());
   return token;
 }
 
-export function isValidSession(database: Database, token: string, now = new Date()): boolean {
-  return (
-    database
-      .prepare('SELECT 1 FROM sessions WHERE hash = ? AND expires_at > ?')
-      .get(hash(token), now.toISOString()) !== undefined
-  );
+/** Whose session this is and how it was opened, `undefined` when the token is unknown or expired. */
+export function sessionOf(
+  database: Database,
+  token: string,
+  now = new Date(),
+): SessionOwner | undefined {
+  const row = database
+    .prepare('SELECT account_id, method FROM sessions WHERE hash = ? AND expires_at > ?')
+    .get(hash(token), now.toISOString()) as
+    { account_id: number; method: SessionMethod } | undefined;
+  return row === undefined ? undefined : { accountId: row.account_id, method: row.method };
+}
+
+/**
+ * Ends the sessions opened through the identity provider. They vouch for an identity that is no longer
+ * linked (or no longer configured): left alone, whoever held one, a stolen account at the provider
+ * included, would stay signed in for the rest of its week after the owner cut the link. The sessions
+ * opened with the key stay: the key is the owner's own, and `setApiKey` ends them all when replaced.
+ * `except` is the hash of one session to spare: the one that has just linked another identity.
+ */
+export function endOidcSessions(database: Database, accountId?: number, except?: string): void {
+  database
+    .prepare(
+      `DELETE FROM sessions WHERE method = 'oidc' AND (? IS NULL OR account_id = ?) AND hash IS NOT ?`,
+    )
+    .run(accountId ?? null, accountId ?? null, except ?? null);
 }
 
 export function endSession(database: Database, token: string): void {

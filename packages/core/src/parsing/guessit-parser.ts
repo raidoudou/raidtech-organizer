@@ -1,5 +1,11 @@
 import { extname } from 'node:path';
-import { GuessItException, guessit, type GuessItResult, type GuessitLanguage } from 'guessit-js';
+import {
+  GuessItException,
+  guessit,
+  pythonLanguageName,
+  type GuessItResult,
+  type GuessitLanguage,
+} from 'guessit-js';
 import type { ExternalId, ParsedKind, ParsedMedia } from '../types/media.js';
 import type { Parser } from '../types/parser.js';
 
@@ -26,7 +32,10 @@ const toList = <T>(value: T | readonly T[] | undefined): readonly T[] =>
 function languageCode(language: string | GuessitLanguage): string | undefined {
   return typeof language === 'string'
     ? language
-    : (language.alpha2 ?? language.alpha3 ?? language.name);
+    : // `output: 'codes'` gives codes; the languages keep the names they had (`French`).
+      language.alpha3 !== undefined
+      ? pythonLanguageName(language.alpha3)
+      : (language.alpha2 ?? language.name);
 }
 
 // guessit-js types most fields as scalars but returns arrays when it finds conflicting
@@ -63,7 +72,8 @@ function otherTitlesOf(title: string): readonly string[] {
   return [];
 }
 
-// guessit already folds `UK` into `GB`; only a plain two-letter code is trusted.
+// `output: 'codes'` gives the ISO code (`US`), the default notation a name (`UNITED STATES`); guessit
+// already folds `UK` into `GB`, and only a plain two-letter code is trusted.
 const countryOf = (value: unknown): string | undefined =>
   typeof value === 'string' && /^[A-Za-z]{2}$/.test(value) ? value.toUpperCase() : undefined;
 
@@ -97,12 +107,12 @@ export class GuessitParser implements Parser {
   }
 
   /** `undefined` when guessit gives up on the input. */
-  private guess(
-    segments: readonly string[],
-    options?: { type: 'movie' },
-  ): GuessItResult | undefined {
+  private guess(segments: readonly string[], type?: 'movie'): GuessItResult | undefined {
     try {
-      return guessit(segments.map((segment) => segment.replace(TAG, '')).join('/'), options);
+      return guessit(segments.map((segment) => segment.replace(TAG, '')).join('/'), {
+        output: 'codes',
+        ...(type !== undefined && { type }),
+      });
     } catch (error) {
       if (error instanceof GuessItException) {
         return undefined;
@@ -162,10 +172,29 @@ export class GuessitParser implements Parser {
         // words are the episode's title), and the two titles must not be one inside the other:
         // `Bref` for the folder and `Bref 2` for the file are the same show, season 2.
         const unrelated = !file.startsWith(folder) && !folder.startsWith(file);
-        if (pushedAside.includes(aloneTitle.toLowerCase()) && base.startsWith(file) && unrelated) {
+        // A folder read as `Title - Subtitle` (`Ça - Bienvenue à Derry`, an alternative title) is the
+        // show's own name, whatever the file calls it (`IT.Welcome.to.Derry`): it is kept.
+        const folderHasSubtitle = toList(guess.alternative_title).length > 0;
+        if (
+          pushedAside.includes(aloneTitle.toLowerCase()) &&
+          base.startsWith(file) &&
+          unrelated &&
+          !folderHasSubtitle
+        ) {
           guess = { ...guess, title: aloneTitle };
         }
       }
+    }
+
+    // The folder can turn a film into an episode: its name repeats the file's, and guessit then
+    // reads the numbers of the title (`Jeanne Dielman, 23, quai du Commerce, 1080 Bruxelles (1976)`
+    // in a folder of the same name is S10E23E80) as it does not for the file alone. When the file
+    // alone is a film and nothing in the path marks an episode, it is one.
+    const film = context.length > 1 && guess.type === 'episode' ? this.guess(fileName) : undefined;
+    if (film?.type === 'movie' && !context.some((segment) => EPISODE_MARKER.test(segment))) {
+      // Its own reading, which keeps the whole title; the folder may hold the year it lacks.
+      guess =
+        film.year === undefined && guess.year !== undefined ? { ...film, year: guess.year } : film;
     }
 
     // A number with no marker that reassembles from season and episode (`2049` = S20E49, `116` =
@@ -185,18 +214,22 @@ export class GuessitParser implements Parser {
       if (EPISODE_MARKER.test(base)) {
         numbersAreAmbiguous = true;
       } else {
-        guess = this.guess(context, { type: 'movie' }) ?? guess;
+        guess = this.guess(context, 'movie') ?? guess;
       }
     } else if (
       guess.type === 'episode' &&
       seasonList.length === 1 &&
-      episodeList.length === 1 &&
+      episodeList.length >= 1 &&
       !EPISODE_MARKER.test(base)
     ) {
-      const token = (seasonList[0] ?? 0) * 100 + (episodeList[0] ?? 0);
-      if (base.includes(String(token))) {
+      // Any of the episodes may be the one reassembled: guessit also reads the other numbers of
+      // the title as episodes (`Jeanne Dielman, 23, quai du Commerce, 1080 Bruxelles` is S10E23E80).
+      const token = episodeList
+        .map((episode) => (seasonList[0] ?? 0) * 100 + episode)
+        .find((candidate) => base.includes(String(candidate)));
+      if (token !== undefined) {
         if (token >= 1900 && token <= 2099) {
-          guess = this.guess(context, { type: 'movie' }) ?? guess;
+          guess = this.guess(context, 'movie') ?? guess;
         } else {
           numbersAreAmbiguous = true;
         }

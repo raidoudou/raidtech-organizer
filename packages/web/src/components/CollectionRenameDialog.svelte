@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { collectionWrites } from '../lib/collection-write.js';
   import { collectionsApi, resultNotice, type CollectionCard } from '../lib/collections.js';
   import { messageOf } from '../lib/errors.js';
   import { t } from '../lib/i18n.svelte.js';
@@ -35,7 +36,7 @@
     working = true;
     failure = undefined;
     try {
-      planned = (await collectionsApi.rename(libraryId, collection.key, trimmed, true)).rewritten;
+      planned = (await collectionsApi.countRename(libraryId, collection.key, trimmed)).rewritten;
     } catch (error) {
       failure = error;
     } finally {
@@ -47,7 +48,7 @@
     working = true;
     failure = undefined;
     try {
-      const result = await collectionsApi.rename(libraryId, collection.key, trimmed, false);
+      const result = await collectionWrites.rename(libraryId, collection.key, trimmed);
       ondone(result.key, resultNotice(result, t));
       dialog?.close();
     } catch (error) {
@@ -92,9 +93,9 @@
         {messageOf(t, failure)}
       </p>{/if}
     <div class="actions">
-      <button type="button" class="btn" disabled={working} onclick={() => dialog?.close()}
-        >{t('web.images.cancel')}</button
-      >
+      <button type="button" class="btn" disabled={working} onclick={() => dialog?.close()}>
+        {t('web.images.cancel')}
+      </button>
       {#if planned !== undefined}
         <button
           type="button"
@@ -102,8 +103,10 @@
           disabled={working}
           onclick={() => {
             planned = undefined;
-          }}>{t('web.collections.rename.back')}</button
+          }}
         >
+          {t('web.collections.rename.back')}
+        </button>
       {/if}
       <button type="submit" class="btn btn-primary" disabled={!changed || working}>
         {#if working}{t('web.loading')}{:else if planned === undefined}{t(

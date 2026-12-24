@@ -1,4 +1,11 @@
-import type { Journal, JournalBatch, TransferMode } from '@kinoshelf/core';
+import type {
+  BatchContent,
+  BatchFilter,
+  BatchType,
+  Journal,
+  JournalBatch,
+  TransferMode,
+} from '@kinoshelf/core';
 import type { StoredError } from './entries.js';
 import type { Execution, ExecutionStore } from './executions.js';
 import type { Job, JobStatus, JobStore } from './jobs.js';
@@ -29,6 +36,10 @@ export interface BatchSummary {
   readonly origin: BatchOrigin | null;
   /** The error shared by the failed files, when the whole batch failed. */
   readonly error: StoredError | null;
+  /** What the batch mostly did; `null` for one that failed before writing anything. */
+  readonly type: BatchType | null;
+  /** What it holds, by sort of operation; `null` as `type` is. */
+  readonly content: BatchContent | null;
 }
 
 export interface BatchOperation {
@@ -71,14 +82,32 @@ export interface Activity {
    * organized library. It stays in the database and in `all`, but a default view leaves it out.
    */
   readonly routine: boolean;
+  /** A batch's `type`, `analysis` for a job; `null` for a batch that failed before writing. */
+  readonly type: ActivityType | null;
+  /** A batch's `content`, for a line that says what it did; `null` for a job. */
+  readonly content: BatchContent | null;
+}
+
+/** A batch's type, or `analysis` for a job (a line that is no batch). */
+export type ActivityType = BatchType | 'analysis';
+
+/** Which lines of the history a read keeps. */
+export interface ActivityFilter {
+  readonly type?: ActivityType;
+  readonly status?: Activity['status'];
+  /** From this instant on (ISO 8601, included). */
+  readonly since?: string;
+  /** Up to this instant (ISO 8601, excluded). */
+  readonly until?: string;
 }
 
 /** What a history read looks up per line, fetched once per request instead of once per line. */
 interface Lookups {
   /** The latest execution of each batch, by batch id. */
   readonly executions: ReadonlyMap<string, Execution>;
-  readonly jobs: ReadonlyMap<string, Job>;
-  readonly modes: ReadonlyMap<string, TransferMode>;
+  /** A batch's origin: asked job by job, only for the lines that are listed. */
+  readonly job: (id: string) => Job | undefined;
+  readonly mode: (id: string) => TransferMode | undefined;
 }
 
 export class History {
@@ -99,12 +128,13 @@ export class History {
    * its own (its batch is its line, and says where it came from); `all` keeps the jobs that
    * finished without moving anything, which a default view hides.
    */
-  activity(options: { all: boolean; limit: number; offset: number }): {
+  activity(options: { limit: number; offset: number } & ActivityFilter): {
     total: number;
     items: Activity[];
   } {
     const withBatch = this.executions.withBatch();
-    const jobs = this.jobs.all();
+    // Only the jobs listed on their own are read here; a batch's job is looked up when its line is made.
+    const jobs = this.jobs.forHistory(options.type === 'analysis');
     const lookups: Lookups = {
       // Newest first, so the first one seen for a batch is its latest.
       executions: withBatch.reduce((byBatch, execution) => {
@@ -113,15 +143,28 @@ export class History {
         }
         return byBatch;
       }, new Map<string, Execution>()),
-      jobs: new Map(jobs.map((job) => [job.id, job])),
-      modes: this.jobs.modes(),
+      job: (id) => this.jobs.get(id),
+      mode: (id) => this.jobs.settings(id)?.mode,
     };
     const batched = new Set(withBatch.filter(isFinished).map((execution) => execution.jobId));
     const executed = this.executions.jobsWithExecution();
     const unfinished = this.executions.unfinished();
     // A line of the page is one of the newest of its own kind: only that many batches are read.
     const wanted = options.offset + options.limit;
-    const journaled = this.journal.batches(wanted);
+    // What the journal can narrow down by itself is asked of it, so the page still reads only its
+    // own batches. A status it does not hold (a batch that failed before writing, a job) is not
+    // among its batches at all, and one it holds but may override (running) is only in the newest.
+    // Analyses are jobs, which the journal does not hold: it is not asked at all.
+    const readsJournal = options.type !== 'analysis';
+    const journalFilter: BatchFilter = {
+      ...(options.type !== undefined && options.type !== 'analysis' && { type: options.type }),
+      ...(options.since !== undefined && { since: options.since }),
+      ...(options.until !== undefined && { until: options.until }),
+      ...((options.status === 'done' || options.status === 'undone') && {
+        undone: options.status === 'undone',
+      }),
+    };
+    const journaled = readsJournal ? this.journal.batches(wanted, journalFilter) : [];
     const lines = [
       ...this.batches(lookups, journaled).map((batch): Activity => ({
         id: batch.id,
@@ -134,11 +177,12 @@ export class History {
         modes: batch.modes,
         error: batch.error,
         routine: false,
+        type: batch.type,
+        content: batch.content,
       })),
       ...jobs
-        .filter((job) => !batched.has(job.id))
-        .map((job): Activity => {
-          const mode = lookups.modes.get(job.id);
+        .filter(({ job }) => !batched.has(job.id))
+        .map(({ job, mode }): Activity => {
           return {
             id: job.id,
             kind: 'job',
@@ -151,13 +195,22 @@ export class History {
             modes: mode ? [mode] : [],
             error: job.error,
             routine: job.status === 'done' && !executed.has(job.id),
+            type: 'analysis',
+            content: null,
           };
         }),
     ]
-      .filter((line) => options.all || !line.routine)
+      // The default view leaves out the analyses that moved nothing; asking for analyses lists them.
+      .filter((line) => options.type === 'analysis' || !line.routine)
+      .filter((line) => keeps(line, options))
       .sort((a, b) => b.at.localeCompare(a.at));
-    // Batches left unread would all be listed (none is routine), so they only add to the count.
-    const unread = this.journal.countBatches() - journaled.length;
+    // Batches left unread would all be listed (none is routine), so they only add to the count,
+    // unless the status asked for is one a finished batch never has.
+    const unread =
+      readsJournal &&
+      (options.status === undefined || options.status === 'done' || options.status === 'undone')
+        ? this.journal.countBatches(journalFilter) - journaled.length
+        : 0;
     return {
       total: lines.length + unread,
       items: lines.slice(options.offset, options.offset + options.limit),
@@ -190,8 +243,8 @@ export class History {
     const mode = execution && this.jobs.settings(execution.jobId)?.mode;
     const lookups: Lookups = {
       executions: new Map(execution ? [[id, execution]] : []),
-      jobs: new Map(job ? [[job.id, job]] : []),
-      modes: new Map(job && mode ? [[job.id, mode]] : []),
+      job: (jobId) => (job?.id === jobId ? job : undefined),
+      mode: (jobId) => (job?.id === jobId ? mode : undefined),
     };
     const summary = batch
       ? this.summarize(batch, execution, lookups)
@@ -243,11 +296,13 @@ export class History {
       failed: execution?.summary?.failed ?? 0,
       origin: originOf(execution, lookups),
       error: null,
+      type: batch.type,
+      content: batch.content,
     };
   }
 
   private summarizeFailed(execution: Execution, lookups: Lookups): BatchSummary {
-    const mode = lookups.modes.get(execution.jobId);
+    const mode = lookups.mode(execution.jobId);
     return {
       id: execution.batchId ?? execution.id,
       at: execution.finishedAt ?? execution.createdAt,
@@ -257,8 +312,24 @@ export class History {
       failed: execution.summary?.failed ?? execution.failures.length,
       origin: originOf(execution, lookups),
       error: execution.error ?? execution.failures[0]?.error ?? null,
+      type: null,
+      content: null,
     };
   }
+}
+
+/**
+ * Whether a line passes the filter. A job is no batch, so it has no type and a type leaves it out;
+ * the journal has already narrowed its own batches, the rest (jobs, failed executions, a status the
+ * journal overrides) is judged here.
+ */
+function keeps(line: Activity, filter: ActivityFilter): boolean {
+  return (
+    (filter.type === undefined || line.type === filter.type) &&
+    (filter.status === undefined || line.status === filter.status) &&
+    (filter.since === undefined || line.at >= filter.since) &&
+    (filter.until === undefined || line.at < filter.until)
+  );
 }
 
 /** `queued` or `running` while the transfer is not over, so a line never says "done" too soon. */
@@ -269,6 +340,6 @@ const isFinished = (execution: Execution): boolean =>
   execution.status === 'done' || execution.status === 'failed';
 
 function originOf(execution: Execution | undefined, lookups: Lookups): BatchOrigin | null {
-  const job = execution && lookups.jobs.get(execution.jobId);
+  const job = execution && lookups.job(execution.jobId);
   return job ? { jobId: job.id, path: job.path } : null;
 }

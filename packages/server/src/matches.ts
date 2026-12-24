@@ -7,10 +7,14 @@ export interface MatchFailure {
   readonly params?: Readonly<Record<string, string | number>>;
 }
 
+export type MatchPhase = 'metadata' | 'files' | 'saving';
+
 export type MatchState =
   | {
       readonly status: 'running';
-      /** Files whose metadata is loaded, out of the files the choice covers. */
+      /** What it is doing: reading the metadata, reading the files, or saving the choice. */
+      readonly phase: MatchPhase;
+      /** Files done in that phase, out of the files the choice covers. */
       readonly done: number;
       readonly total: number;
       readonly current: string | null;
@@ -47,7 +51,7 @@ export class MatchTracker {
 
   constructor(
     /** Tells the clients something moved (the `progress` topic) or ended (`arrivals`). */
-    private readonly changed: (ended: boolean) => void,
+    private readonly changed: (ended: boolean, entryId: string) => void,
   ) {}
 
   /**
@@ -59,15 +63,36 @@ export class MatchTracker {
       throw new ApiError(409, 'queue.match-in-progress');
     }
     this.locks.set(lock, entryId);
-    this.states.set(entryId, { status: 'running', done: 0, total, current: null });
-    this.changed(false);
+    this.states.set(entryId, {
+      status: 'running',
+      phase: 'metadata',
+      done: 0,
+      total,
+      current: null,
+    });
+    this.changed(false, entryId);
   }
 
   progress(entryId: string, done: number, current: string): void {
     const state = this.states.get(entryId);
     if (state?.status === 'running') {
       this.states.set(entryId, { ...state, done, current });
-      this.changed(false);
+      this.changed(false, entryId);
+    }
+  }
+
+  /** The match moves to another phase, or on in it (`done` of `total` files). */
+  phase(
+    entryId: string,
+    phase: MatchPhase,
+    done: number,
+    total: number,
+    current: string | null,
+  ): void {
+    const state = this.states.get(entryId);
+    if (state?.status === 'running') {
+      this.states.set(entryId, { ...state, phase, done, total, current });
+      this.changed(false, entryId);
     }
   }
 
@@ -106,6 +131,6 @@ export class MatchTracker {
         this.states.delete(id);
       }
     }
-    this.changed(true);
+    this.changed(true, entryId);
   }
 }

@@ -6,6 +6,7 @@
   import { ApiError } from '../lib/api.js';
   import PanelSheet from './PanelSheet.svelte';
   import { messageOf } from '../lib/errors.js';
+  import { concerns } from '../lib/event-scope.js';
   import { refetchOn } from '../lib/events.svelte.js';
   import { t } from '../lib/i18n.svelte.js';
   import { imageUrl, workImageUrl, type Settled } from '../lib/arrivals.js';
@@ -174,7 +175,7 @@
     readAll: async () => {
       if (shows !== undefined) {
         limit = shows.total;
-        await load();
+        await load(undefined, false);
       }
     },
   });
@@ -239,7 +240,14 @@
   });
 
   let latest = 0;
-  async function load(wanted = { query, filter, multi, sort, dir }): Promise<void> {
+  /**
+   * `refreshOpen` reads the open shows again too (one request each): what a transfer or an action
+   * changed. A page of the list, a search, a filter or a sort changes none of them, so they say no.
+   */
+  async function load(
+    wanted = { query, filter, multi, sort, dir },
+    refreshOpen = true,
+  ): Promise<void> {
     const ticket = ++latest;
     try {
       // The files that wait for a person are one node at the top, never inside a show: the tabs
@@ -268,11 +276,13 @@
         ),
       );
       // A show that was open is read again, so the tree follows what a transfer changed.
-      const fresh = await Promise.all(
-        opened.map(
-          async (id) => [id, await libraryItems.show(libraryId, id).catch(() => null)] as const,
-        ),
-      );
+      const fresh = refreshOpen
+        ? await Promise.all(
+            opened.map(
+              async (id) => [id, await libraryItems.show(libraryId, id).catch(() => null)] as const,
+            ),
+          )
+        : [];
       if (ticket === latest) {
         shows = answer;
         settling = pages.flatMap((page) => page.items);
@@ -316,11 +326,16 @@
       limit = PAGE_SIZE;
       settleLimit = PAGE_SIZE;
       ticks.clear();
-      void load(wanted);
+      void load(wanted, false);
     });
   });
 
-  refetchOn(['jobs', 'arrivals', 'history', 'settings', 'ready'], () => void load());
+  refetchOn(
+    ['jobs', 'arrivals', 'history', 'settings', 'ready'],
+    () => load(),
+    150,
+    (_topic, data) => concerns(data, { libraryId }),
+  );
 
   /** Folding what holds the episode on display would hide it and leave the panel orphaned. */
   const holdsEpisode = (tmdbId: number, season?: number): boolean =>
@@ -363,6 +378,17 @@
     } catch (error) {
       showFailures = { ...showFailures, [show.tmdbId]: error };
     }
+  }
+
+  /** Folds every show and season; a page that holds an episode keeps its show, as in `toggle`. */
+  function collapseAll(): void {
+    const keep = selection?.kind === 'episode' ? selection.tmdbId : undefined;
+    router.setQuery({
+      open: keep !== undefined && opened.includes(keep) ? listParam([keep]) : undefined,
+      seasons: listParam(
+        keep === undefined ? [] : seasonsOpen.filter((key) => key.startsWith(`${String(keep)}:`)),
+      ),
+    });
   }
 
   const seasonKey = (tmdbId: number, season: number): string => `${tmdbId}:${season}`;
@@ -435,6 +461,13 @@
       }}
       onrun={(action: BulkAction) => void start(action)}
     />
+  {/if}
+  {#if opened.length > 0 || seasonsOpen.length > 0}
+    <div class="tree-tools">
+      <button type="button" class="link" onclick={collapseAll}>
+        {t('web.library.shows.collapseAll')}
+      </button>
+    </div>
   {/if}
   <div
     class="layout"
@@ -525,24 +558,24 @@
                         >
                           {baseName(group.name)}
                         </button>
-                        <span class="chip {lead.state === 'review' ? 'chip-warn' : 'chip-danger'}"
-                          >{t(
+                        <span class="chip {lead.state === 'review' ? 'chip-warn' : 'chip-danger'}">
+                          {t(
                             lead.state === 'review'
                               ? 'web.library.state.review'
                               : 'web.library.state.unrecognized',
-                          )}</span
-                        >
-                        {#if validating}<span class="chip chip-neutral"
-                            >{t('web.queue.validating')}</span
-                          >{:else if failed}<span class="chip chip-danger" role="alert"
-                            >{messageOf(t, failed.error)}</span
-                          >{/if}
-                        {#if group.detached}<span class="chip chip-neutral"
-                            >{t('web.arrivals.detached')}</span
-                          >{/if}
-                        {#if group.files > 1}<span class="muted"
-                            >{t('web.arrivals.files', { count: group.files })}</span
-                          >{/if}
+                          )}
+                        </span>
+                        {#if validating}<span class="chip chip-neutral">
+                            {t('web.queue.validating')}
+                          </span>{:else if failed}<span class="chip chip-danger" role="alert">
+                            {messageOf(t, failed.error)}
+                          </span>{/if}
+                        {#if group.detached}<span class="chip chip-neutral">
+                            {t('web.arrivals.detached')}
+                          </span>{/if}
+                        {#if group.files > 1}<span class="muted">
+                            {t('web.arrivals.files', { count: group.files })}
+                          </span>{/if}
                       {/if}
                     </td>
                   </tr>
@@ -557,13 +590,14 @@
                       use:loadWhenVisible
                       onclick={() => {
                         settleLimit += PAGE_SIZE;
-                        void load();
+                        void load(undefined, false);
                       }}
-                      >{t('web.library.more', {
+                    >
+                      {t('web.library.more', {
                         shown: settleGroups.length,
                         total: settleTotal,
-                      })}</button
-                    >
+                      })}
+                    </button>
                   </td>
                 </tr>
               {/if}
@@ -638,9 +672,9 @@
                 {show.episodes}
                 {#if show.versions.length > 1}
                   <span class="muted" aria-hidden="true">×{show.versions.length}</span>
-                  <span class="sr-only"
-                    >, {t('web.library.versions.count', { count: show.versions.length })}</span
-                  >
+                  <span class="sr-only">
+                    , {t('web.library.versions.count', { count: show.versions.length })}
+                  </span>
                 {/if}
               </td>
               <td><CoverageBadges coverage={show.versions} /></td>
@@ -654,36 +688,36 @@
                       })}
                     >
                       {#snippet children(describedby)}
-                        <span class="chip chip-warn" aria-describedby={describedby}
-                          >{t('web.library.shows.nfo-lacking', {
+                        <span class="chip chip-warn" aria-describedby={describedby}>
+                          {t('web.library.shows.nfo-lacking', {
                             count: show.episodesLackingNfo,
-                          })}</span
-                        >
+                          })}
+                        </span>
                       {/snippet}
                     </Tip>
                   {/if}
                 </td>
               {/if}
               {#if writes.artwork}
-                <td class="mark"
-                  ><Presence value={show.poster} unavailable={lacksOnTmdb(show, 'poster')} /></td
-                >
-                <td class="mark"
-                  ><Presence value={show.fanart} unavailable={lacksOnTmdb(show, 'fanart')} /></td
-                >
+                <td class="mark">
+                  <Presence value={show.poster} unavailable={lacksOnTmdb(show, 'poster')} />
+                </td>
+                <td class="mark">
+                  <Presence value={show.fanart} unavailable={lacksOnTmdb(show, 'fanart')} />
+                </td>
               {/if}
-              {#if writes.logo}<td class="mark"
-                  ><Presence value={show.logo} unavailable={lacksOnTmdb(show, 'logo')} /></td
-                >{/if}
+              {#if writes.logo}<td class="mark">
+                  <Presence value={show.logo} unavailable={lacksOnTmdb(show, 'logo')} />
+                </td>{/if}
               {#if writes.thumb}<td class="mark"></td>{/if}
               <td>
                 {#if show.missing}
                   <!-- The column's header says what it counts; the tooltip spells it out. -->
                   <Tip text={t('web.library.shows.missing', { count: show.missing })}>
                     {#snippet children(describedby)}
-                      <span class="chip chip-warn" aria-describedby={describedby}
-                        >{show.missing}</span
-                      >
+                      <span class="chip chip-warn" aria-describedby={describedby}>
+                        {show.missing}
+                      </span>
                     {/snippet}
                   </Tip>
                 {/if}
@@ -756,15 +790,18 @@
                             ? 'chip-neutral'
                             : present === listed
                               ? 'chip-ok'
-                              : 'chip-warn'}">{present}/{listed}</span
+                              : 'chip-warn'}"
                         >
+                          {present}/{listed}
+                        </span>
                       {/if}
                     </td>
-                    <td
-                      >{#if !empty}<CoverageBadges coverage={season.versions} always />{/if}</td
-                    >
-                    {#if writes.nfo}<td class="mark"><NfoTally tally={season.nfo} always /></td
-                      >{/if}
+                    <td>
+                      {#if !empty}<CoverageBadges coverage={season.versions} always />{/if}
+                    </td>
+                    {#if writes.nfo}<td class="mark">
+                        <NfoTally tally={season.nfo} always />
+                      </td>{/if}
                     {#if writes.artwork}
                       <td class="mark"><Presence value={season.poster} /></td>
                       <td class="mark"></td>
@@ -775,9 +812,9 @@
                       {#if season.missing > 0}
                         <Tip text={t('web.library.shows.missing', { count: season.missing })}>
                           {#snippet children(describedby)}
-                            <span class="chip chip-warn" aria-describedby={describedby}
-                              >{season.missing}</span
-                            >
+                            <span class="chip chip-warn" aria-describedby={describedby}>
+                              {season.missing}
+                            </span>
                           {/snippet}
                         </Tip>
                       {/if}
@@ -804,16 +841,16 @@
                                   episode,
                                 })}
                             >
-                              <span class="code"
-                                >{episodeLabel(episode.season, episode.episode)}</span
-                              >
+                              <span class="code">
+                                {episodeLabel(episode.season, episode.episode)}
+                              </span>
                               {episode.title ?? ''}
                             </button>
                           {:else}
                             <span class="muted row-title">
-                              <span class="code"
-                                >{episodeLabel(episode.season, episode.episode)}</span
-                              >
+                              <span class="code">
+                                {episodeLabel(episode.season, episode.episode)}
+                              </span>
                               {episode.title ?? ''}
                             </span>
                           {/if}
@@ -822,22 +859,23 @@
                         <td colspan={item ? 1 : columns - lead}>
                           <!-- In a season no file holds, every episode is missing: the season says it once. -->
                           {#if episode.state !== 'present' && !(empty && episode.state === 'missing')}
-                            <span class="chip {EPISODE_CHIP[episode.state]}"
-                              >{t(`web.library.episode.${episode.state}`)}</span
-                            >
+                            <span class="chip {EPISODE_CHIP[episode.state]}">
+                              {t(`web.library.episode.${episode.state}`)}
+                            </span>
                           {/if}
                         </td>
                         {#if item}
                           <td>
                             <SlotBadges slots={slotsOf(season.versions, episode.versions)} />
                           </td>
-                          {#if writes.nfo}<td class="mark"><NfoTally tally={episode.nfo} /></td
-                            >{/if}
+                          {#if writes.nfo}<td class="mark">
+                              <NfoTally tally={episode.nfo} />
+                            </td>{/if}
                           {#if writes.artwork}<td class="mark"></td><td class="mark"></td>{/if}
                           {#if writes.logo}<td class="mark"></td>{/if}
-                          {#if writes.thumb}<td class="mark"
-                              ><Presence value={thumbOf(episode.versions)} /></td
-                            >{/if}
+                          {#if writes.thumb}<td class="mark">
+                              <Presence value={thumbOf(episode.versions)} />
+                            </td>{/if}
                           <td></td>
                         {/if}
                       </tr>
@@ -862,9 +900,11 @@
             use:loadWhenVisible
             onclick={() => {
               limit += PAGE_SIZE;
-              void load();
-            }}>{t('web.library.more', { shown: shows.items.length, total: shows.total })}</button
+              void load(undefined, false);
+            }}
           >
+            {t('web.library.more', { shown: shows.items.length, total: shows.total })}
+          </button>
         {/key}
       {/if}
     </div>
@@ -1013,6 +1053,12 @@
     display: inline-flex;
     flex: none;
     width: 16px;
+  }
+
+  .tree-tools {
+    display: flex;
+    justify-content: flex-end;
+    margin-bottom: 0.4rem;
   }
 
   .layout {

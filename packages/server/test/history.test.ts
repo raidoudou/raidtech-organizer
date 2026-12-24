@@ -1,4 +1,5 @@
 import { ExecutionStore } from '../src/executions.js';
+import { MAX_HISTORY_OFFSET } from '../src/schemas.js';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { SqliteJournal } from '@kinoshelf/core';
@@ -54,6 +55,9 @@ interface Line {
   failed: number;
   error: { code: string } | null;
   routine: boolean;
+  at: string;
+  type: string | null;
+  content: { transfers: number; nfo: number; images: number; removed: number } | null;
 }
 
 const view = async (h: Harness, query = ''): Promise<{ total: number; items: Line[] }> =>
@@ -62,6 +66,19 @@ const view = async (h: Harness, query = ''): Promise<{ total: number; items: Lin
 const list = async (h: Harness, query = ''): Promise<Line[]> => (await view(h, query)).items;
 
 describe('GET /api/history', () => {
+  it('refuses an offset that would read the whole journal', async () => {
+    const h = await harness();
+    expect(
+      (await h.request('GET', `/api/history?offset=${String(MAX_HISTORY_OFFSET)}`)).statusCode,
+    ).toBe(200);
+    for (const offset of [MAX_HISTORY_OFFSET + 1, 1_000_000_000]) {
+      expect((await h.request('GET', `/api/history?offset=${String(offset)}`)).statusCode).toBe(
+        400,
+      );
+    }
+    expect((await h.request('GET', `/api/history?offset=-1`)).statusCode).toBe(400);
+  });
+
   it('is empty before anything ran', async () => {
     const h = await harness();
     expect(await list(h)).toEqual([]);
@@ -155,6 +172,95 @@ describe('GET /api/history', () => {
   });
 });
 
+describe('GET /api/history, filters', () => {
+  /** Journals batches made by something else than a rename, as a refresh or a tidy-up would. */
+  function journalBatches(h: Harness): void {
+    const journal = new SqliteJournal(h.database);
+    const base = { source: 'tmdb', createdDirectories: [] };
+    journal.record({
+      ...base,
+      kind: 'generated',
+      id: 'g1',
+      batchId: 'refresh',
+      destination: '/lib/movie.nfo',
+      at: '2026-10-02T09:00:00.000Z',
+    });
+    journal.record({
+      ...base,
+      kind: 'replaced',
+      id: 'r1',
+      batchId: 'collection',
+      destination: '/lib/movie.nfo',
+      backup: '/cfg/replaced/r1',
+      at: '2026-10-03T09:00:00.000Z',
+    });
+    journal.record({
+      ...base,
+      kind: 'removed',
+      id: 'x1',
+      batchId: 'tidy',
+      destination: '/cfg/replaced/x1',
+      backup: '/cfg/replaced/x1',
+      at: '2026-10-05T09:00:00.000Z',
+    });
+  }
+  const ids = (lines: Line[]): string[] => lines.map((line) => line.id);
+
+  it('says what a line did, and calls a job an analysis', async () => {
+    const h = await harness();
+    journalBatches(h);
+    await h.request('POST', '/api/jobs', { path: '/no/such/one' });
+    await h.app.jobs.idle();
+    const lines = await list(h);
+    expect(lines.find((line) => line.id === 'collection')).toMatchObject({
+      type: 'nfo',
+      content: { transfers: 0, nfo: 1, images: 0, removed: 0 },
+    });
+    expect(lines.find((line) => line.kind === 'job')).toMatchObject({
+      type: 'analysis',
+      content: null,
+    });
+  });
+
+  it('keeps one type, and leaves the jobs out', async () => {
+    const h = await harness();
+    journalBatches(h);
+    await run(h);
+    await h.request('POST', '/api/jobs', { path: '/no/such/one' });
+    await h.app.jobs.idle();
+
+    expect(ids(await list(h, '?type=tidy'))).toEqual(['tidy']);
+    expect(ids(await list(h, '?type=nfo'))).toEqual(['collection']);
+    expect((await list(h, '?type=transfer')).map((line) => line.type)).toEqual(['transfer']);
+    expect((await view(h, '?type=metadata')).total).toBe(1);
+  });
+
+  it('keeps one status', async () => {
+    const h = await harness();
+    journalBatches(h);
+    new SqliteJournal(h.database).markUndone('collection');
+    await h.request('POST', '/api/jobs', { path: '/no/such/one' });
+    await h.app.jobs.idle();
+
+    expect(ids(await list(h, '?status=undone'))).toEqual(['collection']);
+    expect(ids(await list(h, '?status=done'))).toEqual(['tidy', 'refresh']);
+    const failed = await view(h, '?status=failed');
+    expect(failed.items.map((line) => line.kind)).toEqual(['job']);
+    expect(failed.total).toBe(1);
+  });
+
+  it('keeps a period, its start included and its end not', async () => {
+    const h = await harness();
+    journalBatches(h);
+    const lines = await view(
+      h,
+      '?since=2026-10-02T09:00:00.000Z&until=2026-10-05T09:00:00.000Z&limit=1',
+    );
+    expect(ids(lines.items)).toEqual(['collection']);
+    expect(lines.total).toBe(2);
+  });
+});
+
 describe('GET /api/batches/:id', () => {
   it('details every operation', async () => {
     const h = await harness();
@@ -222,7 +328,7 @@ describe('GET /api/history, jobs', () => {
     // Stored but not kicked: the analysis is done, its transfer is not.
     new ExecutionStore(h.database).create(analysed);
 
-    const line = (await view(h, '?all=true')).items.find((item) => item.id === analysed);
+    const line = (await view(h, '?type=analysis')).items.find((item) => item.id === analysed);
     expect(line).toMatchObject({ kind: 'job', status: 'queued' });
     const job = (await h.request('GET', `/api/jobs/${analysed}`)).json<{
       execution: { status: string; progress: unknown };
@@ -230,7 +336,7 @@ describe('GET /api/history, jobs', () => {
     expect(job.execution).toMatchObject({ status: 'queued', progress: null });
   });
 
-  it('hides a job that finished and moved nothing, unless asked for all', async () => {
+  it('hides a job that finished and moved nothing, unless asked for analyses', async () => {
     const h = await harness();
     const source = await makeDir();
     await put(join(source, 'Dune.2021.mkv'));
@@ -238,7 +344,7 @@ describe('GET /api/history, jobs', () => {
     await h.app.jobs.idle();
 
     expect(await view(h)).toEqual({ total: 0, items: [] });
-    const all = await view(h, '?all=true');
+    const all = await view(h, '?type=analysis');
     expect(all.total).toBe(1);
     expect(all.items[0]).toMatchObject({
       id: analysed,
@@ -248,6 +354,26 @@ describe('GET /api/history, jobs', () => {
     });
     // Hiding is a view: the job is still there.
     expect((await h.request('GET', `/api/jobs/${analysed}`)).statusCode).toBe(200);
+  });
+
+  it('lists the analyses, the ones that moved nothing too, and no batch', async () => {
+    const h = await harness();
+    await run(h);
+    const source = await makeDir();
+    await put(join(source, 'Dune.2021.mkv'));
+    const routine = await submit(h, source);
+    await submit(h, '/no/such/one');
+    await h.app.jobs.idle();
+
+    // The default view hides the routine one; asking for analyses lists it with the others.
+    expect((await list(h)).some((line) => line.id === routine)).toBe(false);
+    const analyses = await view(h, '?type=analysis');
+    expect(analyses.total).toBe(2);
+    expect(analyses.items.map((line) => [line.kind, line.type])).toEqual([
+      ['job', 'analysis'],
+      ['job', 'analysis'],
+    ]);
+    expect((await view(h, '?type=analysis&status=failed')).total).toBe(1);
   });
 
   it('counts the lines of the view and pages them together', async () => {

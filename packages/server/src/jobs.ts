@@ -23,9 +23,20 @@ export interface PlanSettings {
   readonly destinationRoot: DestinationRoots;
 }
 
+/** A video an analysis left out for its size: its path from the scanned folder, and the sizes compared. */
+export interface LeftOutVideo {
+  readonly file: string;
+  readonly size: number;
+  readonly largest: number;
+}
+
+/** What is kept of them: a folder of thousands of trailers must not fill a row. */
+export const LEFT_OUT_KEPT = 500;
+
 export interface ProcessedJob {
   readonly analysis: Analysis;
   readonly settings: PlanSettings;
+  readonly leftOut?: readonly LeftOutVideo[];
 }
 
 export interface Job {
@@ -126,12 +137,27 @@ export class JobStore {
       .map(toJob);
   }
 
-  /** Every job, newest first: the history merges them with the batches, so it pages in memory. */
-  all(): Job[] {
+  /**
+   * The jobs the history lists on their own, newest first, each with the transfer mode it was analyzed
+   * with: those with no finished batch (a job that made one is folded into it). Routine ones, an
+   * analysis that finished and never had a transfer, are only read when asked for: they are most of the
+   * table and the default view hides them. The history merges these with the batches, so it pages in memory.
+   */
+  forHistory(routine: boolean): { job: Job; mode: TransferMode | null }[] {
     return this.database
-      .prepare<[], JobRow>(`SELECT ${COLUMNS} FROM jobs ORDER BY seq DESC`)
+      .prepare<[], JobRow & { mode: TransferMode | null }>(
+        `SELECT ${COLUMNS}, json_extract(settings, '$.mode') AS mode FROM jobs
+         WHERE NOT EXISTS (SELECT 1 FROM executions e WHERE e.job_id = jobs.id
+                           AND e.batch_id IS NOT NULL AND e.status IN ('done', 'failed'))
+         ${
+           routine
+             ? ''
+             : "AND NOT (status = 'done' AND NOT EXISTS (SELECT 1 FROM executions e WHERE e.job_id = jobs.id))"
+         }
+         ORDER BY seq DESC`,
+      )
       .all()
-      .map(toJob);
+      .map((row) => ({ job: toJob(row), mode: row.mode }));
   }
 
   /** Whether a scan of the library's whole source, or of a folder of it, is queued or running. */
@@ -175,16 +201,12 @@ export class JobStore {
     return row && toJob(row);
   }
 
-  /** The transfer mode each job was analyzed with, read in one go for the history. */
-  modes(): Map<string, TransferMode> {
-    return new Map(
-      this.database
-        .prepare<[], { id: string; mode: TransferMode | null }>(
-          "SELECT id, json_extract(settings, '$.mode') AS mode FROM jobs WHERE settings IS NOT NULL",
-        )
-        .all()
-        .flatMap((row) => (row.mode ? [[row.id, row.mode] as const] : [])),
-    );
+  /** The videos the analysis of a job left out for their size, in the order they were met. */
+  leftOut(id: string): LeftOutVideo[] {
+    const row = this.database
+      .prepare<[string], { skipped: string | null }>('SELECT skipped FROM jobs WHERE id = ?')
+      .get(id);
+    return row?.skipped ? (JSON.parse(row.skipped) as LeftOutVideo[]) : [];
   }
 
   settings(id: string): PlanSettings | undefined {
@@ -219,8 +241,17 @@ export class JobStore {
     this.database.transaction(() => {
       this.entries.insertAll(job.id, processed.analysis.entries);
       this.database
-        .prepare("UPDATE jobs SET status = 'done', finished_at = ?, settings = ? WHERE id = ?")
-        .run(new Date().toISOString(), JSON.stringify(processed.settings), job.id);
+        .prepare(
+          "UPDATE jobs SET status = 'done', finished_at = ?, settings = ?, skipped = ? WHERE id = ?",
+        )
+        .run(
+          new Date().toISOString(),
+          JSON.stringify(processed.settings),
+          processed.leftOut?.length
+            ? JSON.stringify(processed.leftOut.slice(0, LEFT_OUT_KEPT))
+            : null,
+          job.id,
+        );
       if (job.apply) {
         this.executions.create(job.id);
       }

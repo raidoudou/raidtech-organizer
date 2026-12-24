@@ -5,6 +5,7 @@ import { loadConfig } from '@kinoshelf/core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { EntryStore } from '../src/entries.js';
 import {
+  batchOf,
   cleanup,
   fakeProvider,
   harness,
@@ -31,7 +32,7 @@ interface Arrival {
   resolution: string | null;
   sourceId: string | null;
   destination: { libraryId: string | null };
-  destinationOptions: { id: string; name: string }[];
+  destinationOptions: { id: string; name: string; type: string }[];
   duplicate: {
     kind: string;
     path: string;
@@ -99,6 +100,34 @@ describe('GET /api/entries/:id', () => {
   });
 });
 
+describe('POST /api/watch/scan, all', () => {
+  it('sets aside the waiting files that are no longer on the disk', async () => {
+    const { h, downloads } = await setup();
+    const gone = await put(join(downloads, 'Mystery.Home.Video.mkv'));
+    await put(join(downloads, 'Other.Mystery.Film.mkv'));
+    await scanDownloads(h);
+    expect((await arrivals(h)).items).toHaveLength(2);
+
+    // Handled by hand, beside Kinoshelf: the list does not know.
+    await rm(gone);
+    expect((await h.request('POST', '/api/watch/scan', { all: true })).statusCode).toBe(200);
+    await vi.waitFor(async () => {
+      expect((await arrivals(h)).items.map(({ file }) => file)).toEqual(['Other.Mystery.Film.mkv']);
+    });
+  });
+
+  it('leaves everything alone when the arrival folder itself is gone', async () => {
+    const { h, downloads } = await setup();
+    await put(join(downloads, 'Mystery.Home.Video.mkv'));
+    await scanDownloads(h);
+    // An unmounted share: its files cannot be told from deleted ones.
+    await rm(downloads, { recursive: true });
+    await h.request('POST', '/api/watch/scan', { all: true });
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect((await arrivals(h)).items).toHaveLength(1);
+  });
+});
+
 describe('GET /api/arrivals', () => {
   it('lists what an arrival folder holds that needs a human, with where it would go', async () => {
     const { h, roots, downloads } = await setup();
@@ -122,8 +151,12 @@ describe('GET /api/arrivals', () => {
       kind: 'movie',
       destination: { libraryId: 'films' },
     });
-    // Only the libraries of its kind are offered.
-    expect(found.items[1]?.destinationOptions.map((o) => o.id)).toEqual(['films', 'films-4k']);
+    // Every typed library is offered, each with its type: the web keeps those of the kind chosen.
+    expect(found.items[1]?.destinationOptions.map((o) => [o.id, o.type])).toEqual([
+      ['films', 'movie'],
+      ['films-4k', 'movie'],
+      ['series', 'series'],
+    ]);
     expect((await arrivals(h, '?state=review')).items).toEqual([]);
     expect((await arrivals(h, '?state=ready')).items.map((item) => item.file)).toEqual([
       'Dune.2021.mkv',
@@ -132,7 +165,7 @@ describe('GET /api/arrivals', () => {
     expect(roots.films).not.toBe(roots.uhd);
   });
 
-  it('offers every library for a file whose kind nobody could tell', async () => {
+  it('offers the same libraries for a file whose kind nobody could tell', async () => {
     const { h, downloads } = await setup();
     // An episode number with no season: neither a film nor an episode Kinoshelf can place.
     await put(join(downloads, '[Group] Some Anime - 05 [1080p].mkv'));
@@ -168,7 +201,9 @@ describe('GET /api/arrivals', () => {
     // Not the first series library: this folder was told to send movies only. The libraries of the
     // kind stay offered, so a human can still choose one.
     expect(episode?.destination).toEqual({ libraryId: null });
-    expect(episode?.destinationOptions.map((o) => o.id)).toEqual(['series']);
+    expect(episode?.destinationOptions.filter((o) => o.type === 'series').map((o) => o.id)).toEqual(
+      ['series'],
+    );
   });
 
   it('leaves out what a library organized in place holds', async () => {
@@ -177,6 +212,72 @@ describe('GET /api/arrivals', () => {
     expect((await h.request('POST', '/api/libraries/films/scan')).statusCode).toBe(202);
     await h.app.jobs.idle();
     expect((await arrivals(h)).total).toBe(0);
+  });
+
+  describe('with several arrival folders', () => {
+    /** Two files in the downloads and one in a second folder, a path sent by hand besides. */
+    async function twoFolders() {
+      const world = await setup();
+      const other = await makeDir();
+      const created = await world.h.request('POST', '/api/libraries', {
+        name: 'Other',
+        source: other,
+        into: { movie: 'films' },
+      });
+      expect(created.statusCode, created.body).toBe(201);
+      await put(join(world.downloads, 'Mystery.Home.Video.mkv'));
+      await put(join(world.downloads, 'Dune.2021.mkv'));
+      await put(join(other, 'Another.Mystery.Film.mkv'));
+      await scanDownloads(world.h);
+      expect((await world.h.request('POST', '/api/libraries/other/scan')).statusCode).toBe(202);
+      await world.h.app.jobs.idle();
+      return world;
+    }
+
+    it('lists one folder alone, with its own total and counts', async () => {
+      const { h } = await twoFolders();
+      const all = await arrivals(h);
+      expect(all.total).toBe(3);
+      expect(all.sources.map(({ id }) => id)).toEqual(['downloads', 'other']);
+
+      const downloads = await arrivals(h, '?source=downloads');
+      expect(downloads.items.map(({ file }) => file).sort()).toEqual([
+        'Dune.2021.mkv',
+        'Mystery.Home.Video.mkv',
+      ]);
+      expect(downloads.total).toBe(2);
+      expect(downloads.counts).toMatchObject({ ready: 1, unrecognized: 1 });
+      // The folders stay all listed, so the choice can be changed.
+      expect(downloads.sources).toHaveLength(2);
+
+      const other = await arrivals(h, '?source=other&state=unrecognized');
+      expect(other.items.map(({ file }) => file)).toEqual(['Another.Mystery.Film.mkv']);
+      expect(other.counts).toMatchObject({ ready: 0, unrecognized: 1 });
+    });
+
+    it('lists nothing for an id that is not an arrival folder, a library never', async () => {
+      const { h, roots } = await twoFolders();
+      await put(join(roots.films, 'Mystery.In.Place.mkv'));
+      expect((await h.request('POST', '/api/libraries/films/scan')).statusCode).toBe(202);
+      await h.app.jobs.idle();
+
+      for (const source of ['films', 'nowhere']) {
+        const found = await arrivals(h, `?source=${source}`);
+        expect([found.total, found.items]).toEqual([0, []]);
+        expect(Object.values(found.counts)).toEqual([0, 0, 0, 0]);
+      }
+    });
+
+    it('sets aside a state of one folder only', async () => {
+      const { h } = await twoFolders();
+      const answer = await h.request('POST', '/api/entries/ignore', {
+        state: 'unrecognized',
+        source: 'downloads',
+      });
+      expect(answer.json()).toEqual({ ignored: 1, held: 0 });
+      expect((await arrivals(h, '?source=other')).counts.unrecognized).toBe(1);
+      expect((await arrivals(h, '?source=downloads')).counts.unrecognized).toBe(0);
+    });
   });
 
   it('shows a path sent by hand: it belongs to no folder', async () => {
@@ -405,6 +506,25 @@ describe('arrivals the destination library already holds', () => {
     );
     expect((await arrivals(h)).items[0]).toMatchObject({ state: 'ready', duplicate: null });
     expect(roots.uhd).not.toBe(roots.films);
+  });
+
+  it('validates as a movie a file the name read as an episode, in a movie library', async () => {
+    const { h, downloads } = await setup();
+    await put(join(downloads, 'Mystery.Show.S01E01.mkv'));
+    await scanDownloads(h);
+    const [wrong] = (await arrivals(h)).items;
+    expect(wrong).toMatchObject({ kind: 'series' });
+    // The libraries stay offered whatever the name says, each with its type.
+    expect(wrong?.destinationOptions.some(({ type }) => type === 'movie')).toBe(true);
+
+    // A series library does not take a film; a movie one does.
+    const refused = await h.match(wrong?.id ?? '', { ...DUNE, libraryId: 'series' });
+    expect(refused.statusCode).toBe(422);
+    expect((await h.match(wrong?.id ?? '', { ...DUNE, libraryId: 'films' })).statusCode).toBe(200);
+    expect((await arrivals(h)).items[0]).toMatchObject({
+      state: 'ready',
+      destination: { libraryId: 'films' },
+    });
   });
 
   it('validating an other version confirms it: it goes out as a second version', async () => {
@@ -765,5 +885,160 @@ describe('arrivals analysed before the library was scanned', () => {
         .get(id)?.duplicate_kind;
     expect(verdict(jobId)).toBeNull();
     expect((await arrivals(h)).items.map(({ duplicate }) => duplicate !== null)).toEqual([true]);
+  });
+});
+
+describe('a library that replaces its files', () => {
+  const OLD = 'the film, in 1080p';
+  const NEW = 'the very same film, in 2160p, much heavier';
+
+  async function withRules(replace: object) {
+    const world = await setup();
+    const there = await put(DUNE_NAME(world.roots.films), OLD);
+    const changed = await world.h.request('PATCH', '/api/libraries/films', { replace });
+    expect(changed.statusCode).toBe(200);
+    expect((await world.h.request('POST', '/api/libraries/films/scan')).statusCode).toBe(202);
+    await world.h.app.jobs.idle();
+    await put(join(world.downloads, 'Dune.2021.2160p.mkv'), NEW);
+    const jobId = await scanDownloads(world.h);
+    return { ...world, there, jobId };
+  }
+
+  const bySize = { criteria: [{ by: 'size', prefer: 'larger' }] };
+  const folderOf = (root: string): string => join(root, 'Dune (2021) {tmdb-438631}');
+  const videos = async (root: string): Promise<string[]> =>
+    (await readdir(folderOf(root))).filter((name) => name.endsWith('.mkv'));
+  const contents = async (root: string): Promise<string[]> =>
+    Promise.all((await videos(root)).map((name) => readFile(join(folderOf(root), name), 'utf8')));
+
+  const transfer = async (h: Harness, jobId: string): Promise<string> => {
+    const run = await h.request('POST', `/api/plans/${jobId}/execute`);
+    expect(run.statusCode).toBe(202);
+    await h.app.jobs.idle();
+    return batchOf(h, run.json<{ id: string }>().id);
+  };
+
+  it('offers a better arrival as ready, takes the place, and undoes it', async () => {
+    const { h, roots, jobId } = await withRules(bySize);
+    expect((await arrivals(h)).items[0]).toMatchObject({
+      state: 'ready',
+      duplicate: { kind: 'other-version', replaces: true, replacedIsKept: true },
+    });
+
+    const batch = await transfer(h, jobId);
+    expect(await contents(roots.films)).toEqual([NEW]);
+    const kept = (await readdir(join(roots.films, '.kinoshelf-replaced'))).filter(
+      (name) => !name.startsWith('.'),
+    );
+    expect(kept).toHaveLength(1);
+    const listed = async (): Promise<number> =>
+      (await h.request('GET', '/api/libraries/films/items')).json<{ total: number }>().total;
+    expect(await listed()).toBe(1);
+
+    expect((await h.undo(batch)).statusCode).toBe(200);
+    await h.app.jobs.idle();
+    expect(await contents(roots.films)).toEqual([OLD]);
+    expect(await listed()).toBe(1);
+  });
+
+  it('deletes the replaced video when the library keeps none', async () => {
+    const { h, roots, jobId } = await withRules({ ...bySize, keep: false });
+    expect((await arrivals(h)).items[0]?.duplicate).toMatchObject({ replacedIsKept: false });
+    await transfer(h, jobId);
+    expect(await contents(roots.films)).toEqual([NEW]);
+    expect(await readdir(roots.films)).not.toContain('.kinoshelf-replaced');
+    expect((await readdir(folderOf(roots.films))).filter((n) => n.startsWith('.'))).toEqual([]);
+  });
+
+  it('leaves a worse arrival to review, and replaces nothing', async () => {
+    const { h } = await withRules({ criteria: [{ by: 'size', prefer: 'smaller' }] });
+    expect((await arrivals(h)).items[0]).toMatchObject({
+      state: 'review',
+      duplicate: { replaces: false },
+    });
+  });
+
+  /** The series library holds these files of Zorp, and a heavier S01E01 arrives. */
+  async function withEpisode(held: string[]) {
+    const world = await setup();
+    const changed = await world.h.request('PATCH', '/api/libraries/series', { replace: bySize });
+    expect(changed.statusCode).toBe(200);
+    const season = join(world.roots.series, 'Zorp (2010) {tmdb-77}', 'Season 01');
+    const store = new LibraryItemStore(world.h.database);
+    for (const name of held) {
+      const path = await put(join(season, name), OLD);
+      store.put({
+        libraryId: 'series',
+        path,
+        kind: 'series',
+        tmdbId: 77,
+        title: 'Zorp',
+        year: 2010,
+        season: 1,
+        episode: 1,
+        episodeEnd: name.includes('e01-e02') ? 2 : null,
+        state: 'ok',
+        nfo: null,
+        poster: null,
+        fanart: null,
+        logo: null,
+        thumb: null,
+        entryId: null,
+        scanJobId: null,
+        scannedAt: '2026-01-01T00:00:00.000Z',
+        unavailable: [],
+        picture: null,
+      });
+    }
+    await put(join(world.downloads, 'Pack', 'Zorp.S01E01.2160p.mkv'), NEW);
+    const jobId = await scanDownloads(world.h);
+    // The fake provider finds no Zorp by itself: the series is chosen, as for the releases above.
+    const [episode] = (await arrivals(world.h)).items;
+    const zorp = { kind: 'series', id: { provider: 'tmdb', id: 77 }, title: 'Zorp', year: 2010 };
+    expect((await world.h.match(episode?.id ?? '', zorp)).statusCode).toBe(200);
+    return { ...world, season, jobId };
+  }
+
+  it('replaces the one file of an episode, and undoes it', async () => {
+    const { h, season, jobId } = await withEpisode(['Zorp - s01e01.mkv']);
+    expect((await arrivals(h)).items[0]).toMatchObject({
+      state: 'ready',
+      duplicate: { kind: 'other-version', replaces: true, episode: 1 },
+    });
+
+    const batch = await transfer(h, jobId);
+    const now = await readdir(season);
+    expect(now).toHaveLength(1);
+    expect(now).not.toContain('Zorp - s01e01.mkv');
+    expect(await readFile(join(season, now[0] ?? ''), 'utf8')).toBe(NEW);
+
+    expect((await h.undo(batch)).statusCode).toBe(200);
+    await h.app.jobs.idle();
+    expect(await readdir(season)).toEqual(['Zorp - s01e01.mkv']);
+    expect(await readFile(join(season, 'Zorp - s01e01.mkv'), 'utf8')).toBe(OLD);
+  });
+
+  it.each([
+    ['a file holding two episodes', ['Zorp - s01e01-e02.mkv']],
+    ['two versions of the episode', ['Zorp - s01e01 - 720p.mkv', 'Zorp - s01e01 - 1080p.mkv']],
+  ])('replaces nothing when the library holds %s', async (_, held) => {
+    const { h, season, jobId } = await withEpisode(held);
+    // Chosen by hand, it goes out as one more version, beside what is there.
+    expect((await arrivals(h)).items[0]).toMatchObject({
+      state: 'ready',
+      duplicate: { replaces: false, forced: 'confirmed' },
+    });
+    await transfer(h, jobId);
+    expect(await readdir(season)).toEqual(expect.arrayContaining(held));
+    expect(await readdir(season)).toHaveLength(held.length + 1);
+  });
+
+  it('refuses criteria that make no sense', async () => {
+    const { h } = await setup();
+    const patch = (criteria: object[]): Promise<{ statusCode: number }> =>
+      h.request('PATCH', '/api/libraries/films', { replace: { criteria } });
+    expect((await patch([{ by: 'size' }])).statusCode).toBe(422);
+    expect((await patch([{ by: 'hdr', prefer: 'larger' }])).statusCode).toBe(422);
+    expect((await patch([{ by: 'hdr' }, { by: 'hdr' }])).statusCode).toBe(422);
   });
 });

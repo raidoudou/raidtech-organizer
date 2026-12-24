@@ -1,5 +1,5 @@
 /** JSON Schemas of the API: they validate requests, shape responses and feed the OpenAPI file. */
-import { METADATAS, NAMINGS } from '@kinoshelf/core';
+import { BATCH_TYPES, METADATAS, NAMINGS } from '@kinoshelf/core';
 import { HDR_FORMATS } from './probe.js';
 
 const namings = NAMINGS;
@@ -47,8 +47,11 @@ const summarySchema = {
 export const transferProgressSchema = {
   type: 'object',
   nullable: true,
-  required: ['done', 'total', 'current'],
+  required: ['phase', 'done', 'total', 'current'],
   properties: {
+    /** `library`: the files are settled and the library's rows are being written. */
+    phase: { type: 'string', enum: ['files', 'library'] },
+    /** Files settled, or rows written in the `library` phase. */
     done: { type: 'integer' },
     total: { type: 'integer' },
     /** The source of the last file settled. */
@@ -125,10 +128,24 @@ export const jobSchema = {
     'summary',
     'settings',
     'progress',
+    'leftOut',
   ],
   properties: {
     id: { type: 'string', format: 'uuid' },
     path: { type: 'string' },
+    /** Videos the analysis did not read because they are far smaller than the others of their folder. */
+    leftOut: {
+      type: 'array',
+      items: {
+        type: 'object',
+        required: ['file', 'size', 'largest'],
+        properties: {
+          file: { type: 'string', description: 'Path from the scanned folder.' },
+          size: { type: 'integer', description: 'Bytes.' },
+          largest: { type: 'integer', description: 'Bytes of the largest video beside it.' },
+        },
+      },
+    },
     /** The library this job scans, or a release of its watched folder. */
     libraryId: { type: 'string', nullable: true },
     status: { type: 'string', enum: ['queued', 'running', 'done', 'failed', 'cancelled'] },
@@ -464,6 +481,8 @@ export const activitySchema = {
     'modes',
     'error',
     'routine',
+    'type',
+    'content',
   ],
   properties: {
     id: {
@@ -490,6 +509,27 @@ export const activitySchema = {
       description:
         'A job that finished and moved nothing: only listed with `all`, never deleted by it.',
     },
+    type: {
+      type: 'string',
+      enum: [...BATCH_TYPES, 'analysis'],
+      nullable: true,
+      description:
+        'What a batch mostly did, the first that applies: `tidy`, `transfer`, `nfo` (an NFO ' +
+        'rewritten), `images` (an image replaced), `metadata` (files that were missing written). ' +
+        '`analysis` for a job, `null` for a batch that failed before writing anything.',
+    },
+    content: {
+      type: 'object',
+      nullable: true,
+      required: ['transfers', 'nfo', 'images', 'removed'],
+      description: 'How many operations of each sort a batch holds; `null` as `type` is.',
+      properties: {
+        transfers: { type: 'integer' },
+        nfo: { type: 'integer' },
+        images: { type: 'integer' },
+        removed: { type: 'integer' },
+      },
+    },
   },
 } as const;
 
@@ -499,12 +539,31 @@ export const activitySchema = {
  */
 export const MAX_SELECTION = 5000;
 
+/**
+ * A path a client sends. A NUL byte makes `stat` throw a bare `TypeError` (a 500), and nothing
+ * longer than the system's own limit can name a folder: both are refused as a bad request.
+ */
+export const pathString = {
+  type: 'string',
+  minLength: 1,
+  maxLength: 4096,
+  pattern: '^[^\\u0000]*$',
+} as const;
+
 /** Where a notification goes: plain web addresses only, never `file:`, `ftp:` or the like. */
 const httpUrl = { type: 'string', format: 'uri', pattern: '^https?://' } as const;
 
+/** Past this a page is no longer asked for: a library holds tens of thousands of files, not millions. */
+export const MAX_OFFSET = 100_000;
+/**
+ * The history reads every line it skips (the journal's batches and all the jobs are merged and
+ * sorted in memory), so its reach is shorter: filters (`type`, `status`, a period) get to older ones.
+ */
+export const MAX_HISTORY_OFFSET = 10_000;
+
 export const paging = {
   limit: { type: 'integer', minimum: 1, maximum: 200, default: 50 },
-  offset: { type: 'integer', minimum: 0, default: 0 },
+  offset: { type: 'integer', minimum: 0, maximum: MAX_OFFSET, default: 0 },
 } as const;
 
 /** A page of a list, as a route's handler reads it: validation fills in the defaults above. */
@@ -557,6 +616,7 @@ export const settingsSchema = {
     'plexAccount',
     'plex',
     'jellyfin',
+    'oidc',
     'webhooks',
     'publicUrl',
     'watch',
@@ -604,6 +664,44 @@ export const settingsSchema = {
         url: { type: 'string' },
         tokenConfigured: { type: 'boolean' },
         paths: pathMappings,
+      },
+    },
+    oidc: {
+      type: 'object',
+      description:
+        'Sign-in through an OpenID Connect provider. `source` is `env` when ' +
+        '`KINOSHELF_OIDC_ISSUER` is set: the whole block then comes from the environment and ' +
+        'cannot be changed here (409 `settings.oidc-from-env`). The secret is never returned.',
+      required: [
+        'source',
+        'issuer',
+        'clientId',
+        'secretConfigured',
+        'scopes',
+        'usernameClaim',
+        'buttonLabel',
+        'redirectUri',
+        'identity',
+      ],
+      properties: {
+        source: { type: 'string', enum: ['env', 'file'], nullable: true },
+        issuer: { type: 'string', nullable: true },
+        clientId: { type: 'string', nullable: true },
+        secretConfigured: { type: 'boolean' },
+        scopes: { type: 'array', items: { type: 'string' } },
+        usernameClaim: { type: 'string' },
+        buttonLabel: { type: 'string', nullable: true },
+        redirectUri: {
+          type: 'string',
+          description: 'What to register at the provider: the address of the callback.',
+        },
+        identity: {
+          type: 'object',
+          nullable: true,
+          description: 'What the account of this session is linked to at the provider.',
+          required: ['value', 'linkedAt'],
+          properties: { value: { type: 'string' }, linkedAt: { type: 'string' } },
+        },
       },
     },
     webhooks: {
@@ -732,6 +830,19 @@ export const settingsPatchSchema = {
         paths: nullable(pathMappings),
       },
     }),
+    oidc: nullable({
+      type: 'object',
+      required: ['issuer', 'clientId'],
+      additionalProperties: false,
+      properties: {
+        issuer: httpUrl,
+        clientId: { type: 'string', minLength: 1 },
+        clientSecret: { type: 'string', minLength: 1 },
+        scopes: nullable({ type: 'array', minItems: 1, items: { type: 'string', minLength: 1 } }),
+        usernameClaim: nullable({ type: 'string', minLength: 1 }),
+        buttonLabel: nullable({ type: 'string', minLength: 1 }),
+      },
+    }),
     webhooks: {
       type: 'array',
       items: {
@@ -795,7 +906,9 @@ export const matchStateSchema = {
   required: ['status'],
   properties: {
     status: { type: 'string', enum: ['running', 'done', 'failed'] },
-    /** Files whose metadata is loaded, out of `total`: while `running`. */
+    /** What the match is doing: while `running`. */
+    phase: { type: 'string', enum: ['metadata', 'files', 'saving'] },
+    /** Files done in that phase, out of `total`: while `running`. */
     done: { type: 'integer' },
     total: { type: 'integer' },
     current: { type: 'string', nullable: true },
@@ -944,13 +1057,19 @@ export const arrivalsSchema = {
               libraryId: { type: 'string', nullable: true },
             },
           },
-          /** The libraries it could go to: its kind's, or all of them when the kind is unknown. */
+          /** The typed libraries it could go to; the candidate's kind tells which are fit. */
           destinationOptions: {
             type: 'array',
             items: {
               type: 'object',
-              required: ['id', 'name'],
-              properties: { id: { type: 'string' }, name: { type: 'string' } },
+              required: ['id', 'name', 'type', 'anime'],
+              properties: {
+                id: { type: 'string' },
+                name: { type: 'string' },
+                type: { type: 'string', enum: ['movie', 'series'] },
+                // An arrival folder's anime library: it takes movies and shows whatever its type.
+                anime: { type: 'boolean' },
+              },
             },
           },
           reason: entrySchema.properties.reason,
@@ -999,6 +1118,8 @@ export const arrivalsSchema = {
               'episode',
               'size',
               'forced',
+              'replaces',
+              'replacedIsKept',
             ],
             properties: {
               kind: {
@@ -1030,6 +1151,14 @@ export const arrivalsSchema = {
                 nullable: true,
                 description:
                   '`asked`: "Process anyway", to validate. `confirmed`: validated, it goes out.',
+              },
+              replaces: {
+                type: 'boolean',
+                description: 'Its transfer takes the place of that file, by the library criteria.',
+              },
+              replacedIsKept: {
+                type: 'boolean',
+                description: '`false`, with `replaces`: that video is deleted for good.',
               },
             },
           },
@@ -1488,6 +1617,30 @@ export const namingReportSchema = {
   },
 } as const;
 
+/** Which `prefer` goes with which `by` is the configuration's to check (422 `library.invalid`). */
+const libraryReplaceSchema = {
+  type: 'object',
+  required: ['criteria'],
+  additionalProperties: false,
+  properties: {
+    criteria: {
+      type: 'array',
+      minItems: 1,
+      items: {
+        type: 'object',
+        required: ['by'],
+        additionalProperties: false,
+        properties: {
+          by: { type: 'string', enum: ['resolution', 'hdr', 'codec', 'size'] },
+          prefer: { type: 'string', enum: ['av1', 'hevc', 'h264', 'larger', 'smaller'] },
+        },
+      },
+    },
+    /** `false`: the replaced video is deleted for good. Default `true`. */
+    keep: { type: 'boolean' },
+  },
+} as const;
+
 export const librarySchema = {
   type: 'object',
   required: [
@@ -1499,6 +1652,7 @@ export const librarySchema = {
     'naming',
     'metadata',
     'names',
+    'replace',
     'mode',
     'threshold',
     'watch',
@@ -1518,15 +1672,19 @@ export const librarySchema = {
     metadata: { type: 'string', enum: [...metadatas, null], nullable: true },
     /** Typed libraries: its own folder and file names; unset (null), the naming's standard ones. */
     names: { ...libraryNamesSchema, nullable: true },
+    /** Typed libraries: when an arrival takes a file's place; unset (null), never. */
+    replace: { ...libraryReplaceSchema, nullable: true },
     mode: { type: 'string', enum: [...libraryModes, null], nullable: true },
     threshold: { type: 'number', nullable: true },
     watch: { type: 'boolean' },
     lastScan: {
       type: 'object',
       nullable: true,
-      required: ['jobId', 'status'],
+      required: ['jobId', 'status', 'leftOut'],
       properties: {
         jobId: { type: 'string', format: 'uuid' },
+        /** How many videos that scan left out for their size. */
+        leftOut: { type: 'integer' },
         status: { type: 'string', enum: ['queued', 'running', 'done', 'failed', 'cancelled'] },
       },
     },
@@ -1543,6 +1701,7 @@ const libraryFields = {
   naming: { type: 'string', enum: namings },
   metadata: { type: 'string', enum: metadatas },
   names: libraryNamesSchema,
+  replace: libraryReplaceSchema,
   mode: { type: 'string', enum: libraryModes },
   threshold: { type: 'number', minimum: 0, maximum: 100 },
   watch: { type: 'boolean' },
@@ -1567,32 +1726,45 @@ export const libraryPatchSchema = {
     naming: nullable(libraryFields.naming),
     metadata: nullable(libraryFields.metadata),
     names: nullable(libraryFields.names),
+    replace: nullable(libraryFields.replace),
     mode: nullable(libraryFields.mode),
     threshold: nullable(libraryFields.threshold),
     watch: libraryFields.watch,
   },
 } as const;
 
-/** A dry run of a selection: the report of `executionReportSchema`, and what could not be planned. */
-export const selectionReportSchema = {
-  ...executionReportSchema,
-  required: [...executionReportSchema.required, 'skipped'],
+/**
+ * The latest Organize, Complete or version rename of a library (`LibraryPlanTask`): planned again
+ * against the disk in the background, then a report (`dryRun`) or the executions queued.
+ */
+export const planTaskSchema = {
+  type: 'object',
+  required: [
+    'status',
+    'dryRun',
+    'done',
+    'total',
+    'current',
+    'report',
+    'executions',
+    'skipped',
+    'error',
+  ],
   properties: {
-    ...executionReportSchema.properties,
+    status: { type: 'string', enum: ['running', 'done', 'failed'] },
+    dryRun: { type: 'boolean' },
+    done: { type: 'integer' },
+    total: { type: 'integer' },
+    current: { type: 'string', nullable: true },
+    report: { ...executionReportSchema, nullable: true },
+    executions: { type: 'array', items: executionSchema, nullable: true },
     skipped: {
       type: 'array',
       items: { type: 'string' },
-      description: 'Items of the selection with nothing to do (already done, or not scanned).',
+      description:
+        'Items of the selection with nothing to do now (already done, a file that is gone, a conflict).',
     },
-  },
-} as const;
-
-export const selectionRunSchema = {
-  type: 'object',
-  required: ['executions', 'skipped'],
-  properties: {
-    executions: { type: 'array', items: executionSchema },
-    skipped: selectionReportSchema.properties.skipped,
+    error: { ...errorInfo, nullable: true },
   },
 } as const;
 

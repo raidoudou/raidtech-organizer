@@ -3,6 +3,7 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { sniff } from '../src/artwork.js';
 import { itemId } from '../src/library-items.js';
 import { cleanup, fakeProvider, harness, makeDir, put } from './harness.js';
 
@@ -129,6 +130,14 @@ describe('the images of a movie', () => {
     expect((await h.request('GET', `${base}/logo/file`)).statusCode).toBe(404);
   });
 
+  it('does not load an image in place that is larger than any image should be', async () => {
+    const { h, base, dir } = await organized();
+    await writeFile(join(dir, 'poster.jpg'), Buffer.alloc(21 * 1024 * 1024, 0xff));
+    const file = await h.request('GET', `${base}/poster/file`);
+    expect(file.statusCode).toBe(422);
+    expect(file.json()).toMatchObject({ error: { code: 'image.url-too-large' } });
+  });
+
   it('replaces a poster and adds a logo in one batch, and says which offered image is in place', async () => {
     const { h, base, dir } = await organized();
     const response = await apply(h, base, [
@@ -234,17 +243,20 @@ describe('the images of a movie', () => {
 
 describe('the page of a movie says whether its images can be changed', () => {
   const page = async (h: Harness, base: string) =>
-    (await h.request('GET', base.replace(/\/images$/, ''))).json<{
+    (await h.request('GET', base.replace(/\/images$/, '/presence'))).json<{
       images: { poster: boolean; fanart: boolean; logo: boolean } | null;
-      logoPath: string | null;
     }>();
 
   it('does when the profile writes images', async () => {
     const { h, base } = await organized();
     expect(await page(h, base)).toMatchObject({
       images: { poster: true, fanart: false, logo: false },
-      logoPath: '/logo.png',
     });
+    // The disk is read apart: the page itself carries neither the images nor the NFO.
+    const detail = (await h.request('GET', base.replace(/\/images$/, ''))).json<object>();
+    expect(detail).toHaveProperty('logoPath', '/logo.png');
+    expect(detail).not.toHaveProperty('images');
+    expect(detail).not.toHaveProperty('nfoFiles');
   });
 
   it.each([
@@ -441,12 +453,13 @@ describe('the images of a show', () => {
 
   it('says on its page that the images can be changed, with its logo', async () => {
     const { h, base } = await show();
-    const page = (await h.request('GET', base.replace(/\/images$/, ''))).json<{
+    const presence = (await h.request('GET', base.replace(/\/images$/, '/presence'))).json<{
       images: { poster: boolean; fanart: boolean; logo: boolean } | null;
-      logoPath: string | null;
     }>();
-    expect(page.images).toEqual({ poster: true, fanart: false, logo: false });
+    expect(presence.images).toEqual({ poster: true, fanart: false, logo: false });
+    const page = (await h.request('GET', base.replace(/\/images$/, ''))).json<object>();
     expect(page).toHaveProperty('logoPath');
+    expect(page).not.toHaveProperty('images');
   });
 
   it('has nothing to change for a show the library does not hold', async () => {
@@ -578,5 +591,15 @@ describe('the image of an episode', () => {
     expect(
       codeOf(await apply(h, base, [{ type: 'poster', source: 'tmdb', value: '/poster.jpg' }])),
     ).toBe('image.not-editable');
+  });
+});
+
+describe('sniff', () => {
+  it('takes the whole PNG signature and a JPEG marker, not the first two bytes', () => {
+    expect(sniff(Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0]))).toBe('png');
+    expect(sniff(Uint8Array.from([0xff, 0xd8, 0xff, 0xe0, 0]))).toBe('jpeg');
+    expect(sniff(Uint8Array.from([0x89, 0x50, 0x00, 0x00]))).toBeUndefined();
+    expect(sniff(Uint8Array.from([0xff, 0xd8, 0x00, 0x00]))).toBeUndefined();
+    expect(sniff(Uint8Array.from([]))).toBeUndefined();
   });
 });

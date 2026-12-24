@@ -4,12 +4,14 @@ import { AttemptLimiter } from './attempts.js';
 import { serverCommand } from './command.js';
 import { generateApiKey, hasApiKey, isValidApiKey, setApiKey } from './auth.js';
 import { isLocalHost } from './local-host.js';
+import { cookieIsSecure } from './oidc-config.js';
 import { errorSchema } from './schemas.js';
 import {
   createSession,
   endSession,
-  isValidSession,
+  OWNER_ACCOUNT_ID,
   readCookie,
+  sessionOf,
   SESSION_COOKIE,
   SESSION_TTL_MS,
   sessionCookie,
@@ -30,9 +32,18 @@ const sessionSchema = {
 
 const sessionStateSchema = {
   ...sessionSchema,
-  required: ['authenticated', 'command'],
+  required: ['authenticated', 'command', 'oidc'],
   properties: {
     ...sessionSchema.properties,
+    oidc: {
+      type: 'object',
+      nullable: true,
+      description:
+        'Single sign-on, when a provider is set up and an identity is linked: the sign-in page ' +
+        'then offers a button that starts `GET /api/auth/oidc/start`.',
+      required: ['label'],
+      properties: { label: { type: 'string' } },
+    },
     command: {
       type: 'string',
       description: "What to type to run the server's commands, such as `api-key create`.",
@@ -42,6 +53,14 @@ const sessionStateSchema = {
 
 export const sessionToken = (request: FastifyRequest): string | undefined =>
   readCookie(request.headers.cookie, SESSION_COOKIE);
+
+/** The account of a request: its session's, or the owner's for a script holding the key. */
+export function accountOf(database: Database, request: FastifyRequest): number {
+  const token = sessionToken(request);
+  return (
+    (token === undefined ? undefined : sessionOf(database, token)?.accountId) ?? OWNER_ACCOUNT_ID
+  );
+}
 
 /**
  * `SameSite=Strict` already keeps the cookie off cross-site requests; this also refuses a write
@@ -70,6 +89,10 @@ export function registerSessionRoutes(
   /** Host names the first-launch key may be created through, besides the local ones. */
   allowed: readonly string[] = [],
   attempts: AttemptLimiter = new AttemptLimiter(),
+  /** The button the sign-in page offers: set once a provider is configured and an identity linked. */
+  oidcButton: () => { label: string } | null = () => null,
+  /** Where the public address may be set (`KINOSHELF_PUBLIC_URL`), for the cookie's `Secure`. */
+  env: Readonly<Record<string, string | undefined>> = {},
 ): void {
   app.get(
     '/api/session',
@@ -83,9 +106,10 @@ export function registerSessionRoutes(
     (request) => {
       const token = sessionToken(request);
       return {
-        authenticated: token !== undefined && isValidSession(database, token),
+        authenticated: token !== undefined && sessionOf(database, token) !== undefined,
         setup: !hasApiKey(database),
         command: serverCommand(),
+        oidc: oidcButton(),
       };
     },
   );
@@ -169,14 +193,20 @@ export function registerSessionRoutes(
       }
       if (!isValidApiKey(database, request.body.apiKey)) {
         attempts.failed(request.ip);
-        request.log.warn({ ip: request.ip }, 'Refused a sign-in with a wrong API key');
+        const notice = attempts.refusalNotice();
+        if (notice) {
+          request.log.warn(
+            { ip: request.ip, ...(notice.suppressed > 0 && { suppressed: notice.suppressed }) },
+            'Refused a sign-in with a wrong API key',
+          );
+        }
         return reply.code(401).send({ error: { code: 'auth.unauthorized' } });
       }
       attempts.succeeded(request.ip);
-      const token = createSession(database);
+      const token = createSession(database, { accountId: OWNER_ACCOUNT_ID, method: 'key' });
       void reply.header(
         'set-cookie',
-        sessionCookie(token, { secure: request.protocol === 'https', maxAgeMs: SESSION_TTL_MS }),
+        sessionCookie(token, { secure: cookieIsSecure(request, env), maxAgeMs: SESSION_TTL_MS }),
       );
       return { authenticated: true };
     },
@@ -202,7 +232,7 @@ export function registerSessionRoutes(
       return reply
         .header(
           'set-cookie',
-          sessionCookie('', { secure: request.protocol === 'https', maxAgeMs: 0 }),
+          sessionCookie('', { secure: cookieIsSecure(request, env), maxAgeMs: 0 }),
         )
         .code(204)
         .send();

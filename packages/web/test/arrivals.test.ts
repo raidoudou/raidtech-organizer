@@ -4,6 +4,7 @@ import { en, fr } from '@kinoshelf/i18n';
 import {
   STATUS_LABEL,
   defaultLibrary,
+  fittingLibraries,
   detectPresent,
   pickedLibrary,
   folderOf,
@@ -37,7 +38,7 @@ const arrival = (over: Partial<Arrival> = {}): Arrival => ({
   year: 2021,
   sourceId: 'dl',
   destination: { libraryId: 'films' },
-  destinationOptions: [{ id: 'films', name: 'Films' }],
+  destinationOptions: [{ id: 'films', name: 'Films', type: 'movie', anime: false }],
   reason: null,
   candidates: [],
   unknownEpisodes: [],
@@ -64,6 +65,8 @@ describe('libraryLinkOf', () => {
     episode: null,
     size: 10,
     forced: null,
+    replaces: false,
+    replacedIsKept: true,
   } as const;
 
   it('opens a movie on its search and its page, a series on the season of the episode', () => {
@@ -81,8 +84,8 @@ describe('defaultLibrary and pickedLibrary', () => {
     sourceId: 'animes',
     destination: { libraryId: null },
     destinationOptions: [
-      { id: 'series', name: 'Series' },
-      { id: 'animes', name: 'Animes' },
+      { id: 'series', name: 'Series', type: 'series', anime: false },
+      { id: 'animes', name: 'Animes', type: 'series', anime: true },
     ],
   });
 
@@ -98,6 +101,20 @@ describe('defaultLibrary and pickedLibrary', () => {
     const sent = arrival({ sourceId: null, destination: { libraryId: null } });
     expect(defaultLibrary(sent)).toBe('films');
     expect(pickedLibrary(sent, 'films')).toBe('films');
+  });
+});
+
+describe('fittingLibraries', () => {
+  const films = { id: 'films', name: 'Films', type: 'movie', anime: false } as const;
+  const series = { id: 'series', name: 'Series', type: 'series', anime: false } as const;
+  const animes = { id: 'animes', name: 'Animes', type: 'series', anime: true } as const;
+  const ids = (kind: 'movie' | 'series' | null): string[] =>
+    fittingLibraries([films, series, animes], kind).map(({ id }) => id);
+
+  it('narrows to the kind, an anime library taking movies and shows alike', () => {
+    expect(ids('movie')).toEqual(['films', 'animes']);
+    expect(ids('series')).toEqual(['series', 'animes']);
+    expect(ids(null)).toEqual(['films', 'series', 'animes']);
   });
 });
 
@@ -471,6 +488,30 @@ describe('detectPresent', () => {
     });
     expect(scanned).toEqual(['films', 'shows']);
     expect(count).toBe(2);
+  });
+
+  it('reads only the libraries the chosen arrival folder sends to', async () => {
+    const scanned: string[] = [];
+    const libraries = [
+      { id: 'films', type: 'movie' },
+      { id: 'uhd', type: 'movie' },
+      { id: 'shows', type: 'series' },
+      { id: 'downloads', type: null, into: { movie: 'films', series: 'shows' } },
+      { id: 'other', type: null, into: { movie: 'uhd' } },
+    ] as never;
+    const api = {
+      list: () => Promise.resolve(libraries),
+      scan: (id: string) => {
+        scanned.push(id);
+        return Promise.resolve({ id: `job-${id}` });
+      },
+    };
+    expect(await detectPresent(api, 'other')).toBe(1);
+    expect(scanned).toEqual(['uhd']);
+    scanned.length = 0;
+    expect(await detectPresent(api, 'downloads')).toBe(2);
+    expect(scanned).toEqual(['films', 'shows']);
+    expect(await detectPresent(api, 'nowhere')).toBe(0);
   });
 
   it('counts a library already being scanned: that scan is the one wanted', async () => {

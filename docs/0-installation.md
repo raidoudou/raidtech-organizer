@@ -37,6 +37,13 @@ services:
     stop_grace_period: 5m
 ```
 
+**Who can reach it.** `'8484:8484'` opens the port on every interface of the machine: any device of your
+network can reach Kinoshelf, over plain HTTP, behind the API key. That is what you want to open it from another
+computer. `'127.0.0.1:8484:8484'` keeps it to the machine itself: choose it when a reverse proxy on that machine
+adds TLS (then also set `KINOSHELF_TRUST_PROXY` and `KINOSHELF_PUBLIC_URL`, see
+[Configuration](6-configuration.md)), or when you only use Kinoshelf from a terminal there. Do not forward the
+port to the internet as it is.
+
 Images are published on GHCR for `linux/amd64` and `linux/arm64`. The container keeps its database
 and `config.yaml` in `/config`, listens on `8484`, and its `HEALTHCHECK` calls `/health`. Inside it,
 `kinoshelf` (the CLI) and `kinoshelf-server` are on the PATH.
@@ -47,6 +54,10 @@ Set `PUID` and `PGID` to the owner of your media folders (`id <user>`; 1000 by d
 runs as that user, so what it moves, copies or links belongs to you. It gives `/config` to this user
 at start and never touches the permissions of the media folders, which that user must be able to
 read and write.
+
+Keep that user unprivileged, and mount only the folders Kinoshelf needs. Whoever holds the API key can
+browse, from the Settings' folder picker, every folder that user can read (names only, never file
+contents), and can have any of them scanned: what is not mounted in the container cannot be seen.
 
 - **TrueNAS**: use the `apps` user (568). Kinoshelf moves, links and writes files, so that user
   needs write access to the datasets holding your libraries and downloads folders: make it their
@@ -187,7 +198,7 @@ minutes are over.
 ## Updating
 
 Docker: `docker compose pull && docker compose up -d`. The database migrates itself at start, and
-only forward: keep a backup (System › Maintenance › Back up the database) before a big jump.
+only forward: keep a backup (System › Maintenance › Back up the journal database) before a big jump.
 
 ## Where the data is
 
@@ -201,4 +212,16 @@ validate.
 The example publishes plain HTTP to the whole network. To reach Kinoshelf from elsewhere, put a
 reverse proxy that adds TLS in front of it, and set `KINOSHELF_TRUST_PROXY` to the proxy's address
 (or a range, or `true`). Without it, every request seems to come from the proxy, and the server sees
-neither the browser's host name nor HTTPS.
+neither the browser's host name nor HTTPS. If you sign in through an identity provider, `KINOSHELF_PUBLIC_URL`
+can also say the address outright (see [Single sign-on](10-single-sign-on.md#address-and-reverse-proxy)).
+
+Two things to know about this setting:
+
+- **Wrong keys are counted per address.** Ten wrong keys within ten minutes lock an address out for the
+  rest of the window, a right key included (an IPv6 client is counted by its /64). Behind a proxy that is
+  not declared, that address is the proxy's: ten wrong keys from anyone would lock out the owner too. When a
+  request carries `X-Forwarded-For` while the setting is empty, Kinoshelf says so once in the log (System ›
+  Logs, `auth`).
+- **Use `true` only when the proxy is the one way in.** It believes `X-Forwarded-For` from anyone, so an
+  instance that can also be reached directly lets a client choose the address it is counted as, and the
+  limit means nothing. Otherwise name the proxy's address or range.

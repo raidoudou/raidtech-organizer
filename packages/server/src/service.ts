@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { lstat } from 'node:fs/promises';
+import { lstat, stat } from 'node:fs/promises';
 import { basename, dirname, extname, isAbsolute, join, relative } from 'node:path';
 import {
   buildProfile,
@@ -13,6 +13,7 @@ import {
   type LoadedMetadata,
   executePlan,
   madeByUs,
+  mapLimited,
   undoBatch,
   selectItems,
   type Candidate,
@@ -35,15 +36,21 @@ import {
   type Operation,
   type TransferOperation,
   type OperationResult,
+  type Classification,
   type Plan,
   type PlanInput,
   type PlanItem,
   type UndoEntryResult,
+  REPLACED_DIRECTORY,
+  type JournalEntry,
 } from '@kinoshelf/core';
 import { ApiError } from './api-error.js';
+import type { Prober, SizeReader, TraitReader } from './probe.js';
+import { replacingFor, type Replacing } from './replacing.js';
 import { CollectionStore } from './collections.js';
 import {
   isPresent,
+  DuplicateScope,
   type Duplicate,
   type DuplicateFinder,
   type DuplicateKind,
@@ -57,9 +64,10 @@ import {
   type StoredCandidate,
   type StoredError,
 } from './entries.js';
+import { EpisodeAcks, type EpisodeAck } from './episode-acks.js';
 import type { Execution, ExecutionStore } from './executions.js';
 import type { Job, JobStore, PlanSettings } from './jobs.js';
-import type { LibrarySnapshot } from './library-items.js';
+import { typedLibraryHolding, WRITE_LOT, type LibrarySnapshot } from './library-items.js';
 import type { MatchState, MatchTracker } from './matches.js';
 import { ManualMatches, pathsOf } from './manual-matches.js';
 import type { WorkInfo } from './notify/message.js';
@@ -125,6 +133,10 @@ export interface ServiceDeps extends ProcessorDeps {
   readonly duplicates: DuplicateFinder;
   /** The validations in flight: one match at a time per release, with their progress. */
   readonly matches: MatchTracker;
+  /** Reads a video, to compare an arrival with the file it might replace. */
+  readonly prober: Prober;
+  /** Reads a folder of a library again: an undo brought back a video its rows have forgotten. */
+  readonly rescan: (path: string, libraryId: string) => void;
   /** Replaces the download of the images a plan writes, for tests: the default is the network. */
   readonly fetchImage?: ImageFetcher;
 }
@@ -169,6 +181,62 @@ const report = (result: OperationResult): OperationReport => ({
  * Each step goes through the core (planner, executor, journal), so the rules that keep the
  * disk safe (no overwrite, no hardlink fallback) are the core's, not re-implemented here.
  */
+/** Files compared with the library at once: each costs a `stat`, on a share that is a round trip. */
+const DUPLICATES_AT_ONCE = 8;
+
+/** Maps `items` with at most `limit` calls in flight, the results in the order of the items. */
+async function mapAtMost<T, R>(
+  limit: number,
+  items: readonly T[],
+  fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const worker = async (): Promise<void> => {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await fn(items[index] as T);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return results;
+}
+
+/**
+ * The planner's readers, telling `onRead` which file each read is for: `reads` holds the distinct
+ * files read so far (a file asked twice, for its size and its codecs, is one).
+ */
+function counted(
+  sizes: { sizeOf?: SizeReader },
+  traits: { traitsOf: TraitReader },
+  onRead: (path: string) => void,
+  reads: Set<string>,
+): { sizeOf?: SizeReader; traitsOf: TraitReader } {
+  const seen = (path: string): void => {
+    reads.add(path);
+    onRead(path);
+  };
+  const { sizeOf } = sizes;
+  return {
+    ...(sizeOf && {
+      sizeOf: async (path: string) => {
+        try {
+          return await sizeOf(path);
+        } finally {
+          seen(path);
+        }
+      },
+    }),
+    traitsOf: async (path: string) => {
+      try {
+        return await traits.traitsOf(path);
+      } finally {
+        seen(path);
+      }
+    },
+  };
+}
+
 export class Service {
   constructor(private readonly deps: ServiceDeps) {}
 
@@ -258,29 +326,54 @@ export class Service {
     }
     const followers: string[] = [];
     let done = 0;
+    const tracker = this.deps.matches;
     for (const { libraryId: id, files } of groups.values()) {
       try {
-        const planned = await this.planGroup(files, main, candidate, id, (current) => {
-          done += 1;
-          this.deps.matches.progress(entry.id, done, basename(current));
-        });
-        for (const { file, item } of planned) {
-          const classification = classifyItem(item);
-          this.deps.entries.setMatch(
-            file.id,
-            classification,
+        const planned = await this.planGroup(
+          files,
+          main,
+          candidate,
+          id,
+          (current) => {
+            done += 1;
+            tracker.progress(entry.id, done, basename(current));
+          },
+          (read, total, current) => {
+            tracker.phase(entry.id, 'files', read, total, basename(current));
+          },
+        );
+        tracker.phase(entry.id, 'saving', 0, planned.length, null);
+        const classes = planned.map(({ item }) => classifyItem(item));
+        // One transaction for the release, one write of its rows, one pass over the library's
+        // episodes: per file, each was a commit and a regrouping of the whole library.
+        this.deps.entries.setMatches(
+          planned.map(({ file, item }, index) => ({
+            id: file.id,
+            classification: classes[index] as Classification,
             item,
-            { candidate, score: 100 },
-            { libraryId: id },
-          );
-          this.deps.snapshot.matched(this.require(file.id), candidate);
-          // The next scans take this choice instead of weighing the name again.
-          new ManualMatches(this.deps.database).remember(pathsOf(file.path, item), candidate);
-          await this.markDuplicate(file, candidate.id, { validated: true });
-          if (file.id !== entry.id && classification !== 'conflict') {
+          })),
+          { candidate, score: 100 },
+          { libraryId: id },
+        );
+        await this.deps.snapshot.matched(
+          planned.map(({ file }) => ({ entry: this.require(file.id), candidate })),
+        );
+        // The next scans take this choice instead of weighing the name again.
+        const manual = new ManualMatches(this.deps.database);
+        this.deps.database.transaction(() => {
+          for (const { file, item } of planned) {
+            manual.remember(pathsOf(file.path, item), candidate);
+          }
+        })();
+        await this.markReleaseDuplicates(
+          planned.map(({ file }) => file),
+          candidate.id,
+        );
+        planned.forEach(({ file }, index) => {
+          if (file.id !== entry.id && classes[index] !== 'conflict') {
             followers.push(file.id);
           }
-        }
+        });
       } catch (error) {
         if (files.includes(main)) {
           throw error;
@@ -316,6 +409,8 @@ export class Service {
     candidate: Candidate,
     libraryId: string | null,
     onLoaded: (path: string) => void,
+    /** The plan reads a file with ffprobe (`read` of `total` files so far, the last one named). */
+    onRead?: (read: number, total: number, path: string) => void,
   ): Promise<{ file: Entry; item: PlanItem }[]> {
     const settings = this.settingsFor(files[0] ?? main, libraryId);
     const profile = buildProfile(settings.profile);
@@ -346,13 +441,20 @@ export class Service {
       }
       onLoaded(file.path);
     }
+    const reads = new Set<string>();
     const plan = await createPlan(inputs, {
       profile,
       destinationRoot: settings.destinationRoot,
       mode: settings.mode,
       ...(loader.needsMetadata && { imageUrl: provider.imageUrl.bind(provider) }),
-      ...withSizeReader(this.deps),
-      ...withTraitReader(this.deps, libraryId),
+      ...counted(
+        withSizeReader(this.deps),
+        withTraitReader(this.deps, libraryId),
+        (path) => {
+          onRead?.(reads.size, planned.length, path);
+        },
+        reads,
+      ),
       madeByUs: (path) => madeByUs(this.deps.journal, path),
     });
     return planned.map((file, index) => {
@@ -468,6 +570,8 @@ export class Service {
       lenient?: boolean;
       applyVersion?: boolean;
       libraryId?: string | null;
+      /** The library's file it takes the place of (see `replacingOf`). */
+      replacing?: Replacing | undefined;
     } = {},
   ): Promise<PlanItem> {
     const settings = this.settingsFor(entry, options.libraryId);
@@ -499,6 +603,7 @@ export class Service {
           ...metadata,
           ...(override && { collectionOverride: override }),
           ...(options.applyVersion && { applyVersion: true }),
+          ...(options.replacing && { replacing: options.replacing }),
         },
       ],
       {
@@ -528,9 +633,15 @@ export class Service {
     const found = this.pendingEntry(entryId);
     const entry =
       screenSize === undefined ? found : { ...found, parsed: { ...found.parsed, screenSize } };
+    const chosen = this.chosenLibrary(entry, candidate, libraryId);
     return this.planWith(entry, candidate, {
       lenient: true,
-      libraryId: this.chosenLibrary(entry, candidate, libraryId),
+      libraryId: chosen,
+      replacing: await this.replacingOf(
+        entry,
+        candidate.id,
+        this.destinationOf({ ...entry, destinationLibraryId: chosen }).libraryId,
+      ),
     });
   }
 
@@ -590,6 +701,8 @@ export class Service {
     season: number | null;
     episode: number | null;
     size: number | null;
+    replaces: boolean;
+    replacedIsKept: boolean;
     forced: 'asked' | 'confirmed' | null;
   } | null {
     const { duplicate } = entry;
@@ -606,6 +719,8 @@ export class Service {
       ...this.deps.duplicates.describe(duplicate.libraryId, duplicate.path),
       size: duplicate.size,
       forced: duplicate.forced,
+      replaces: entry.item?.replaces !== undefined,
+      replacedIsKept: entry.item?.replaces?.keptIn !== null,
     };
   }
 
@@ -614,12 +729,14 @@ export class Service {
     return (this.deps.config.libraries ?? []).filter(({ into }) => into !== undefined);
   }
 
-  /** The libraries a file could go to: the typed ones of its kind, all of them if it has none. */
-  destinationOptions(entry: Entry): LibraryConfig[] {
-    const kind = kindOf(entry);
-    return (this.deps.config.libraries ?? []).filter(
-      (library) => library.type !== undefined && (kind === null || this.accepts(library, kind)),
-    );
+  /**
+   * The libraries a file could go to: every typed one. The name's reading of the kind is a guess
+   * (a movie called `Jeanne Dielman, 23, quai du Commerce` reads as an episode), so the web narrows
+   * the list to the kind of the candidate chosen, by each library's `type` (`isAnimeLibrary` ones
+   * take both).
+   */
+  destinationOptions(): LibraryConfig[] {
+    return (this.deps.config.libraries ?? []).filter(({ type }) => type !== undefined);
   }
 
   /**
@@ -663,16 +780,103 @@ export class Service {
   }
 
   /**
+   * The file of `libraryId` the entry takes the place of by that library's criteria. Only for what
+   * arrives: a file already inside a library is never used to replace another of it.
+   */
+  private async replacingOf(
+    entry: Entry,
+    work: ExternalId | undefined,
+    libraryId: string | null,
+  ): Promise<Replacing | undefined> {
+    const library = this.typedLibrary(libraryId);
+    if (
+      !library?.replace ||
+      work?.provider !== 'tmdb' ||
+      library.type !== kindOf(entry) ||
+      typedLibraryHolding(this.deps.config, entry.path)
+    ) {
+      return undefined;
+    }
+    return replacingFor({
+      entry,
+      library,
+      files: this.deps.duplicates.filesOf(entry, library.id, work.id),
+      prober: this.deps.prober,
+    });
+  }
+
+  /**
+   * Once the verdicts are stored, plans again the files whose replacement starts or stops to apply:
+   * the plan is what says a file replaces another. A file of the library is replaced by one
+   * arrival only: the next one in line is a human's to settle.
+   */
+  private async planReplacements(ids: readonly string[]): Promise<void> {
+    const claimed = new Set<string>();
+    for (const id of ids) {
+      const entry = this.require(id);
+      const current = entry.item?.replaces;
+      const other = entry.duplicate?.kind === 'other-version';
+      const stored = entry.candidates.find((c) => c.id.id === entry.item?.externalId.id);
+      // Without a candidate to plan from, or a verdict either way, nothing can change.
+      if (!stored || (!current && !other)) {
+        continue;
+      }
+      const { libraryId } = this.destinationOf(entry);
+      let replacing = other
+        ? await this.replacingOf(entry, entry.item?.externalId, libraryId)
+        : undefined;
+      if (replacing && claimed.has(replacing.path)) {
+        replacing = undefined;
+      }
+      if (replacing) {
+        claimed.add(replacing.path);
+      }
+      if (
+        current?.path === replacing?.path &&
+        current?.mtimeMs === replacing?.mtimeMs &&
+        current?.keptIn === replacing?.keptIn
+      ) {
+        continue;
+      }
+      try {
+        const item = await this.planWith(
+          { ...entry, parsed: entry.item?.parsed ?? entry.parsed },
+          toCandidate(stored),
+          { libraryId, replacing },
+        );
+        this.deps.entries.setMatch(id, classifyItem(item), item);
+      } catch {
+        // The provider is down: the plan stands, and the executor checks the file it replaces.
+      }
+    }
+  }
+
+  /**
    * Compares each file of an arrival job with the library it goes to, once the plans are final, so
    * Arrivals can tell what is already there without reading the disk.
    */
   private async markDuplicates(job: Job): Promise<void> {
-    for (const entry of this.deps.entries.list(job.id)) {
-      if (entry.classification === 'unrecognized' || entry.classification === 'compliant') {
-        continue;
-      }
-      const best = entry.item?.externalId ?? entry.candidates[0]?.id;
-      await this.markDuplicate(entry, best, { job });
+    const entries = this.deps.entries
+      .list(job.id)
+      .filter(
+        ({ classification }) => classification !== 'unrecognized' && classification !== 'compliant',
+      );
+    // Lots, like the library's rows: one transaction each (a commit per file is an `fsync` per file),
+    // the rows of a work read once per lot, and the event loop let through between two.
+    for (let start = 0; start < entries.length; start += WRITE_LOT) {
+      const scope = new DuplicateScope();
+      const verdicts = await mapAtMost(
+        DUPLICATES_AT_ONCE,
+        entries.slice(start, start + WRITE_LOT),
+        (entry) =>
+          this.verdictOfFile(entry, entry.item?.externalId ?? entry.candidates[0]?.id, {
+            job,
+            scope,
+          }),
+      );
+      this.deps.entries.setDuplicates(verdicts);
+      await this.planReplacements(verdicts.map(({ id }) => id));
+      await new Promise<void>((resolve) => setImmediate(resolve));
     }
   }
 
@@ -686,17 +890,43 @@ export class Service {
     work: ExternalId | undefined,
     options: { job?: Job; validated?: boolean } = {},
   ): Promise<void> {
+    this.deps.entries.setDuplicates([await this.verdictOfFile(entry, work, options)]);
+  }
+
+  /** The verdict to store for a file, not yet written. */
+  private async verdictOfFile(
+    entry: Entry,
+    work: ExternalId | undefined,
+    options: { job?: Job; validated?: boolean; scope?: DuplicateScope } = {},
+  ): Promise<{ id: string; duplicate: Duplicate | null; forced: 'asked' | 'confirmed' | null }> {
     const fresh = this.require(entry.id);
     const libraryId = this.destinationOf(fresh, options.job).libraryId;
-    const verdict = await this.verdictFor(fresh, work, libraryId);
+    const verdict = await this.verdictFor(fresh, work, libraryId, options.scope);
     const asked = entry.duplicate?.forced != null && entry.duplicate.path === verdict?.path;
-    this.deps.entries.setDuplicate(
-      entry.id,
-      verdict,
-      options.validated && verdict && (verdict.kind === 'other-version' || asked)
-        ? 'confirmed'
-        : null,
+    return {
+      id: entry.id,
+      duplicate: verdict,
+      forced:
+        options.validated && verdict && (verdict.kind === 'other-version' || asked)
+          ? 'confirmed'
+          : null,
+    };
+  }
+
+  /**
+   * The files of a release compared with the library: its rows of the show are read once, the files
+   * they hold `stat`ed once, a few at a time, and the verdicts written in one transaction.
+   */
+  private async markReleaseDuplicates(
+    files: readonly Entry[],
+    work: ExternalId | undefined,
+  ): Promise<void> {
+    const scope = new DuplicateScope();
+    const verdicts = await mapAtMost(DUPLICATES_AT_ONCE, files, (file) =>
+      this.verdictOfFile(file, work, { validated: true, scope }),
     );
+    this.deps.entries.setDuplicates(verdicts);
+    await this.planReplacements(verdicts.map(({ id }) => id));
   }
 
   /** What `libraryId` holds of the file's work: nothing for a kind that library does not take. */
@@ -704,13 +934,14 @@ export class Service {
     entry: Entry,
     work: ExternalId | undefined,
     libraryId: string | null,
+    scope?: DuplicateScope,
   ): Promise<Duplicate | null> {
     const kind = kindOf(entry);
     return kind !== null &&
       work?.provider === 'tmdb' &&
       libraryId !== null &&
       this.accepts(this.typedLibrary(libraryId), kind)
-      ? this.deps.duplicates.verdict(entry, libraryId, work.id)
+      ? this.deps.duplicates.verdict(entry, libraryId, work.id, scope)
       : null;
   }
 
@@ -764,10 +995,72 @@ export class Service {
           changed += 1;
           present += verdict !== null && isPresent(verdict.kind) ? 1 : 0;
         }
+        // Even an unchanged verdict: the file in the library may have changed under the same name.
+        await this.planReplacements([entry.id]);
       }
       checked += batch.entries.length;
       progress?.(checked);
       // The disk is read for each file: let requests through between two batches.
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+  }
+
+  /**
+   * Sets aside the waiting arrivals whose file is no longer on the disk (moved, renamed or deleted
+   * by hand, or by another tool): nothing could transfer them, and nothing else would take them
+   * out of Arrivals. Only a file the disk says is absent (`ENOENT`, `ENOTDIR`) goes: a share that
+   * cannot be read says nothing, and one whose arrival folder is gone is left alone as a whole.
+   * What a transfer holds or a validation is rewriting is left too. Not journaled: it is an
+   * `ignored` entry, no file was touched, and "Check all" brings back what is there again.
+   */
+  async setAsideGone(
+    progress?: (checked: number) => void,
+    /** Gets the arrival folder of each file set aside (`null`: a path sent by hand). */
+    touched?: Set<string | null>,
+  ): Promise<number> {
+    const { entries, executions, matches, jobs } = this.deps;
+    const arrivalIds = this.arrivalFolders().map(({ id }) => id);
+    const held = executions.pendingEntries();
+    const rootUp = new Map<string, boolean>();
+    const reachable = async (job: Job | undefined): Promise<boolean> => {
+      const source = this.deps.config.libraries?.find(({ id }) => id === job?.libraryId)?.source;
+      if (source === undefined) {
+        return true;
+      }
+      let up = rootUp.get(source);
+      if (up === undefined) {
+        up = await stat(source).then(
+          (info) => info.isDirectory(),
+          () => false,
+        );
+        rootUp.set(source, up);
+      }
+      return up;
+    };
+    const jobOf = new Map<string, Job | undefined>();
+    let [after, checked, gone] = [0, 0, 0];
+    for (;;) {
+      const batch = entries.pendingBatch(arrivalIds, after, 200, true);
+      if (batch.entries.length === 0) {
+        return gone;
+      }
+      after = batch.last;
+      for (const entry of batch.entries) {
+        if (!jobOf.has(entry.jobId)) {
+          jobOf.set(entry.jobId, jobs.get(entry.jobId));
+        }
+        const holding = held.get(entry.jobId);
+        if (holding === null || holding?.has(entry.id) || matches.locked(this.lockOf(entry))) {
+          continue;
+        }
+        if ((await isAbsent(entry.path)) && (await reachable(jobOf.get(entry.jobId)))) {
+          entries.resolve(entry.id, 'ignored');
+          touched?.add(jobOf.get(entry.jobId)?.libraryId ?? null);
+          gone += 1;
+        }
+      }
+      checked += batch.entries.length;
+      progress?.(checked);
       await new Promise((resolve) => setImmediate(resolve));
     }
   }
@@ -826,10 +1119,12 @@ export class Service {
     if (library?.type === undefined) {
       return false;
     }
-    return (
-      library.type === kind ||
-      (this.deps.config.libraries ?? []).some(({ into }) => into?.anime === library.id)
-    );
+    return library.type === kind || this.isAnimeLibrary(library.id);
+  }
+
+  /** Whether an arrival folder sends its anime to this library (`into.anime`). */
+  isAnimeLibrary(id: string): boolean {
+    return (this.deps.config.libraries ?? []).some(({ into }) => into?.anime === id);
   }
 
   /**
@@ -855,6 +1150,45 @@ export class Service {
     } catch {
       return undefined;
     }
+  }
+
+  /**
+   * Accepts the episodes of a release that TMDB does not list (its numbering differs, or it lacks
+   * the season): from now on they are matched as if it did, in a rescan and anywhere the series
+   * comes in. A season TMDB lacks entirely is accepted whole, so an episode arriving later is
+   * covered; otherwise, the episodes of the files. 409 `queue.no-unknown-episode` when none is.
+   */
+  acceptUnknownEpisodes(entryId: string): { accepted: number } {
+    const entry = this.pendingEntry(entryId);
+    const group = this.deps.entries.releaseGroup(entry);
+    const files = group.some(({ id }) => id === entry.id) ? group : [entry, ...group];
+    this.requireFree(files);
+
+    const acks: EpisodeAck[] = [];
+    const unknown = files.filter(({ candidates, parsed }) => {
+      const [best] = candidates;
+      if (
+        best?.episodeUnknown !== true ||
+        best.id.provider !== 'tmdb' ||
+        parsed.kind !== 'episode' ||
+        parsed.season === undefined
+      ) {
+        return false;
+      }
+      const base = { tmdbId: best.id.id, season: parsed.season };
+      if (best.seasonUnknown === true) {
+        acks.push({ ...base, episode: null });
+      } else {
+        acks.push(...parsed.episodes.map((episode) => ({ ...base, episode })));
+      }
+      return true;
+    });
+    if (unknown.length === 0) {
+      throw new ApiError(409, 'queue.no-unknown-episode');
+    }
+    new EpisodeAcks(this.deps.database).accept(acks);
+    this.deps.entries.clearUnknownEpisodes(unknown.map(({ id }) => id));
+    return { accepted: unknown.length };
   }
 
   /**
@@ -890,7 +1224,7 @@ export class Service {
    * or running holds (or a validation is rewriting) is left alone and counted apart. The write is
    * one statement: a state of several hundred files is not as many requests or events.
    */
-  ignoreMany(target: { ids: readonly string[] } | { state: ArrivalState }): {
+  ignoreMany(target: { ids: readonly string[] } | { state: ArrivalState; source?: string }): {
     ignored: number;
     held: number;
   } {
@@ -903,6 +1237,7 @@ export class Service {
             : {
                 state: target.state,
                 arrivalIds: this.arrivalFolders().map(({ id }) => id),
+                ...(target.source !== undefined && { source: target.source }),
               },
         ),
       ),
@@ -1094,18 +1429,32 @@ export class Service {
    */
   async planVersions(
     jobId: string,
-    entryIds: readonly string[],
+    /** `path` is where the library's row says the video is now, which may not be where the scan saw it. */
+    targets: readonly { entryId: string; path: string }[],
     screenSize?: string,
-  ): Promise<{ ready: Map<string, PlanItem>; refused: Map<string, PlanItem> }> {
+    onProgress?: (done: number, total: number, current: string) => void,
+  ): Promise<{
+    ready: Map<string, PlanItem>;
+    refused: Map<string, PlanItem>;
+    failed: Map<string, Error>;
+  }> {
     this.requireDoneJob(jobId);
     const ready = new Map<string, PlanItem>();
     const refused = new Map<string, PlanItem>();
-    for (const id of entryIds) {
-      const entry = this.deps.entries.get(id);
-      const stored = entry?.candidates.find(({ id: c }) => c.id === entry.item?.externalId.id);
-      if (!entry || entry.jobId !== jobId || entry.parsed.kind === 'unknown' || !stored) {
+    const failed = new Map<string, Error>();
+    let done = 0;
+    for (const { entryId: id, path } of targets) {
+      done += 1;
+      const found = this.deps.entries.get(id);
+      const stored = found?.candidates.find(({ id: c }) => c.id === found.item?.externalId.id);
+      if (!found || found.jobId !== jobId || found.parsed.kind === 'unknown' || !stored) {
         continue;
       }
+      // Nothing is planned from a file that is not there, nor asked of the provider.
+      if (!(await exists(path))) {
+        continue;
+      }
+      const entry = { ...found, parsed: { ...found.parsed, path } };
       // A size chosen by hand wins over what the name says, which wins over what the file shows.
       const size =
         screenSize ??
@@ -1113,20 +1462,108 @@ export class Service {
         (await sizeReaderOf(this.deps)?.(entry.parsed.path));
       const named =
         size === undefined ? entry : { ...entry, parsed: { ...entry.parsed, screenSize: size } };
-      const item = await this.planWith(named, toCandidate(stored), {
-        applyVersion: true,
-      });
+      let item: PlanItem;
+      try {
+        item = await this.planWith(named, toCandidate(stored), { applyVersion: true });
+      } catch (error) {
+        // The provider cannot give this work: the others go on, and the caller says why.
+        failed.set(id, asError(error));
+        continue;
+      }
+      onProgress?.(done, targets.length, path);
       if (item.status === 'ready') {
         ready.set(id, item);
       } else if (item.status === 'conflict') {
         refused.set(id, item);
       }
     }
-    return { ready, refused };
+    return { ready, refused, failed };
+  }
+
+  /**
+   * Plans again, against the disk and the provider as they are now, files of a library that the scan
+   * planned: what "Organize" and "Complete" run, so the preview says what the run will do and not what
+   * the scan saw. A work's files are planned together (the show's own files go with one episode, not
+   * with each). `path` is where the library's row says the video is, which a move since the scan
+   * (here or by another tool) may have changed.
+   *
+   * `ready` has something to do; `refused` is a conflict (the destination is taken…); `unchanged` is
+   * already as the profile wants; `gone` is a file that is no longer there, never planned.
+   */
+  async planLive(
+    jobId: string,
+    libraryId: string,
+    targets: readonly { entryId: string; path: string }[],
+    onProgress?: (done: number, total: number, current: string) => void,
+  ): Promise<{
+    ready: Map<string, PlanItem>;
+    refused: Map<string, PlanItem>;
+    unchanged: Set<string>;
+    gone: Set<string>;
+    failed: Map<string, Error>;
+  }> {
+    this.requireDoneJob(jobId);
+    const ready = new Map<string, PlanItem>();
+    const refused = new Map<string, PlanItem>();
+    const unchanged = new Set<string>();
+    const gone = new Set<string>();
+    const failed = new Map<string, Error>();
+    const groups = new Map<string, { candidate: Candidate; files: Entry[] }>();
+    for (const { entryId, path } of targets) {
+      const entry = this.deps.entries.get(entryId);
+      const stored = entry?.candidates.find(({ id }) => id.id === entry.item?.externalId.id);
+      if (!entry || entry.jobId !== jobId || entry.parsed.kind === 'unknown' || !stored) {
+        unchanged.add(entryId);
+        continue;
+      }
+      // Nothing is planned from a file that is not there: the executor would only fail on it.
+      if (!(await exists(path))) {
+        gone.add(entryId);
+        continue;
+      }
+      const key = JSON.stringify(stored.id);
+      const group = groups.get(key) ?? { candidate: toCandidate(stored), files: [] };
+      group.files.push({ ...entry, parsed: { ...entry.parsed, path } });
+      groups.set(key, group);
+    }
+    const total = [...groups.values()].reduce((sum, { files }) => sum + files.length, 0);
+    let done = 0;
+    // The works are told apart a few at a time: on a cold cache each is a request to the provider,
+    // and a library of a thousand films one after another waits a thousand round trips.
+    await mapLimited([...groups.values()], WORKS_AT_ONCE, async ({ candidate, files }) => {
+      const [main] = files;
+      if (!main) {
+        return;
+      }
+      let planned: { file: Entry; item: PlanItem }[];
+      try {
+        planned = await this.planGroup(files, main, candidate, libraryId, (current) => {
+          done += 1;
+          onProgress?.(done, total, current);
+        });
+      } catch (error) {
+        // One work the provider cannot give (it is down for it, say) must not cost the others:
+        // its files are left out, and the caller says why.
+        for (const file of files) {
+          failed.set(file.id, asError(error));
+        }
+        return;
+      }
+      for (const { file, item } of planned) {
+        if (item.status === 'conflict') {
+          refused.set(file.id, item);
+        } else if (item.status === 'ready' && item.operations.length > 0) {
+          ready.set(file.id, item);
+        } else {
+          unchanged.add(file.id);
+        }
+      }
+    });
+    return { ready, refused, unchanged, gone, failed };
   }
 
   /** Makes the planned version names what the files wait to do, so a transfer can run them. */
-  commitVersions(ready: ReadonlyMap<string, PlanItem>): void {
+  commitPlans(ready: ReadonlyMap<string, PlanItem>): void {
     for (const [id, item] of ready) {
       this.deps.entries.setMatch(id, 'to-rename', item);
     }
@@ -1142,6 +1579,8 @@ export class Service {
     execution: Execution,
     onSettled?: (done: number, total: number, path: string) => void,
     onStart?: (total: number) => void,
+    /** The files are settled: the library's rows are being written (`written` of `rows`). */
+    onLibrary?: (written: number, rows: number) => void,
   ): Promise<ExecutionOutcome> {
     const { groups, held } = await this.prepare(execution.jobId, execution.entryIds ?? undefined, {
       persist: true,
@@ -1197,7 +1636,8 @@ export class Service {
         onSettled?.(done + failed, total, entry.path);
       });
     }
-    this.deps.snapshot.transferred(execution.jobId, settled);
+    onLibrary?.(0, settled.length);
+    await this.deps.snapshot.transferred(execution.jobId, settled, onLibrary);
     await this.planWhatIsLeft(this.deps.snapshot.stillToWrite(execution.jobId, settled));
     await this.clearReleases(execution.jobId, settled, batchId);
     return { summary: { done, failed }, files };
@@ -1382,7 +1822,13 @@ export class Service {
       (operation): operation is TransferOperation =>
         operation.type === 'transfer' && operation.role === 'main',
     );
-    if (!entry.item || !main || entry.parsed.kind === 'unknown') {
+    // A name taken by the very file it replaces is not taken: the executor checks that one.
+    if (
+      !entry.item ||
+      !main ||
+      entry.parsed.kind === 'unknown' ||
+      entry.item.replaces?.path === main.destination
+    ) {
       return entry;
     }
     const taken = await lstat(main.destination).then(
@@ -1410,7 +1856,9 @@ export class Service {
     let item: PlanItem;
     try {
       // The stored plan's own reading of the name: a size chosen by hand lives only there.
-      item = await this.planWith({ ...entry, parsed: entry.item.parsed }, toCandidate(stored));
+      item = await this.planWith({ ...entry, parsed: entry.item.parsed }, toCandidate(stored), {
+        replacing: entry.item.replaces,
+      });
     } catch {
       // The provider is down: the stored plan stands, and the executor still refuses to overwrite.
       return entry;
@@ -1480,8 +1928,9 @@ export class Service {
           )
           .map(({ entry }) => entry.id),
       );
-      this.deps.snapshot.undone(journal.entriesOf(batchId).filter(({ id }) => !kept.has(id)));
+      await this.deps.snapshot.undone(journal.entriesOf(batchId).filter(({ id }) => !kept.has(id)));
       entries.reopenBatch(batchId);
+      this.rescanRestored(journal.entriesOf(batchId).filter(({ id }) => !kept.has(id)));
     }
     return {
       batchId: result.batchId,
@@ -1495,6 +1944,20 @@ export class Service {
         error: e.error ?? null,
       })),
     };
+  }
+
+  /** The videos an undo put back where a replacement had taken them from, read again. */
+  private rescanRestored(restored: readonly JournalEntry[]): void {
+    for (const entry of restored) {
+      if (entry.kind !== 'removed' || !entry.backup.includes(REPLACED_DIRECTORY)) {
+        continue;
+      }
+      const library = typedLibraryHolding(this.deps.config, entry.destination);
+      if (library) {
+        const folder = dirname(entry.destination);
+        this.deps.rescan(folder === library.source ? entry.destination : folder, library.id);
+      }
+    }
   }
 
   /** `done` when the video itself went through; anything else needs a human again. */
@@ -1627,4 +2090,42 @@ function toCandidate(stored: StoredCandidate): Candidate {
     ...(stored.year !== undefined && { year: stored.year }),
     ...(stored.posterPath !== undefined && { posterPath: stored.posterPath }),
   };
+}
+
+/** Works planned at once (as many as the analysis of a scan reads details for). */
+const WORKS_AT_ONCE = 4;
+
+/** What was thrown, as an error (a provider may throw anything). */
+const asError = (thrown: unknown): Error =>
+  thrown instanceof Error ? thrown : new Error(String(thrown));
+
+/** Whether something is at the path (a link counts, whatever it points at). */
+const exists = (path: string): Promise<boolean> =>
+  lstat(path).then(
+    () => true,
+    () => false,
+  );
+
+/** A share that does not answer: one `lstat` must not hold the whole pass for ever. */
+const ABSENCE_TIMEOUT_MS = 30_000;
+
+/** Whether the disk says the path is not there: any other answer, or none, says nothing. */
+async function isAbsent(path: string): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([
+      lstat(path),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`No answer for ${path}`));
+        }, ABSENCE_TIMEOUT_MS);
+      }),
+    ]);
+    return false;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === 'ENOENT' || code === 'ENOTDIR';
+  } finally {
+    clearTimeout(timer);
+  }
 }

@@ -7,6 +7,7 @@ import {
   type ImageFetcher,
   type Journal,
   type LibraryConfig,
+  REPLACED_DIRECTORY,
 } from '@kinoshelf/core';
 import type { Database } from '@kinoshelf/core';
 import Fastify, { LogController, type FastifyInstance } from 'fastify';
@@ -16,19 +17,23 @@ import { hasApiKey, isValidApiKey } from './auth.js';
 import { serverCommand } from './command.js';
 import { MatchTracker } from './matches.js';
 import { ProgressTracker } from './progress.js';
+import { LOOP_WARN_MS, LoopMonitor } from './loop-delay.js';
 import { sharesFolder } from './system-paths.js';
 import { EntryStore } from './entries.js';
-import { EventBus, registerEventRoutes } from './events.js';
+import { ActivityFeed } from './activity-feed.js';
+import { EventBus, registerEventRoutes, type EventScope } from './events.js';
 import { ExecutionStore } from './executions.js';
 import { History } from './history.js';
 import { registerImageRoutes } from './images.js';
 import { JobStore, type Job } from './jobs.js';
 import { registerLogRoutes } from './log-routes.js';
 import { UndoTasks } from './undo-tasks.js';
+import { LibraryPlanTasks } from './library-plan-tasks.js';
 import { registerMaintenanceRoutes, type TidyTask } from './maintenance-routes.js';
 import { DatabaseTasks } from './database-tasks.js';
 import { imdbRatingsOf } from './imdb-ratings.js';
 import { ImdbNfo, ImdbNfoTasks } from './imdb-nfo.js';
+import { NfoRegenerator, NfoTasks } from './nfo-regenerate.js';
 import { ReplacedFiles } from './replaced-files.js';
 import { DEFAULT_BACKUP_KEEP, DEFAULT_REPLACED_RETENTION_DAYS } from './settings.js';
 import { registerTmdbRoutes } from './tmdb-routes.js';
@@ -41,9 +46,17 @@ import { revertedFolders } from './notify/paths.js';
 import { CollectionImageStore } from './collection-images.js';
 import { CollectionScreen } from './collection-screen.js';
 import { registerCollectionRoutes } from './collection-routes.js';
-import { SendTasks } from './collection-tasks.js';
+import { SendTasks, WriteTasks } from './collection-tasks.js';
 import { CollectionEditor, CollectionStore, hasCollections } from './collections.js';
 import { DuplicateFinder } from './duplicates.js';
+import { OidcClient } from './oidc.js';
+import {
+  oidcButton,
+  registerOidcProtectedRoutes,
+  registerOidcPublicRoutes,
+  type OidcRoutesContext,
+} from './oidc-routes.js';
+import { oidcSettings } from './oidc-config.js';
 import { Reevaluation } from './reevaluation.js';
 import { createProcessor, type ProcessorDeps } from './processor.js';
 import { forgetReplacedScans, purgeHistory, type LibraryScan } from './purge.js';
@@ -59,7 +72,7 @@ import { LibraryItemStore, LibrarySnapshot } from './library-items.js';
 import { JobRunner, type ExecutionRunner, type JobProcessor } from './runner.js';
 import { healthSchema } from './schemas.js';
 import { Service } from './service.js';
-import { isValidSession } from './sessions.js';
+import { sessionOf } from './sessions.js';
 import { OnboardingStore } from './onboarding.js';
 import { registerOnboardingRoutes } from './onboarding-routes.js';
 import { PlexTv, type PlexTvOptions } from './notify/plex-auth.js';
@@ -74,6 +87,9 @@ import { registerHealthRoutes } from './health-routes.js';
 import { Activity } from './activity.js';
 import {
   collectionSendSource,
+  collectionWriteSource,
+  nfoRegenerateSource,
+  libraryPlanSource,
   maintenanceSource,
   imdbSource,
   matchSource,
@@ -93,6 +109,8 @@ import { registerSessionRoutes, sameOrigin, sessionToken } from './session-route
 
 declare module 'fastify' {
   interface FastifyInstance {
+    /** What the clients are told; tests listen to it instead of opening a stream. */
+    events: EventBus;
     /** The queue worker; tests await `jobs.idle()` instead of sleeping. */
     jobs: JobRunner;
     /** Tells the targets of `notify`; tests await `notifier.idle()` for what is in flight. */
@@ -107,6 +125,8 @@ declare module 'fastify' {
     reevaluation: Reevaluation;
     /** The folder watcher; tests await `watcher.idle()`. */
     watcher: FolderWatcher;
+    /** Sign-in through an identity provider; reads the settings at each use. */
+    oidc: OidcClient;
   }
 }
 
@@ -179,10 +199,10 @@ export function trustProxyOf(value: string | undefined): boolean | string {
  * Builds the HTTP layer without listening, so tests can drive it with `inject`. Routes stay thin:
  * the logic lives in the core. Responses carry codes and parameters, never translated text.
  */
-const COLLECTION_RETRY_MS = 15 * 60_000;
 
 export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
   const logs = options.logs ?? new LogStore();
+  const trustProxy = trustProxyOf(options.env.KINOSHELF_TRUST_PROXY);
   const app = Fastify({
     logger:
       options.logger || options.logs
@@ -197,7 +217,11 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
         : false,
     // A request is one line, at `debug` (below): two at `info` each would drown the rest.
     logController: new LogController({ disableRequestLogging: true }),
-    trustProxy: trustProxyOf(options.env.KINOSHELF_TRUST_PROXY),
+    trustProxy,
+    // A collection's key holds its name (200 characters, up to 9 bytes each once encoded): the
+    // router's default of 100 answered 414 for a long one, which could then be neither renamed nor
+    // given images.
+    routerOptions: { maxParamLength: 2048 },
     // Fastify strips unknown fields by default; a client sending `dryRun` must hear it is not
     // supported rather than believe it was honored.
     ajv: { customOptions: { removeAdditional: false } },
@@ -218,13 +242,35 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
     }
     done();
   });
+  // Nobody is trusted to forward an address, yet one arrived: a reverse proxy is in front and
+  // `KINOSHELF_TRUST_PROXY` does not name it, so every client counts as the proxy and ten wrong
+  // keys lock everyone out, the owner included. Told once per run, not per request.
+  let forwardedWarned = false;
+  app.addHook('onRequest', (request, _reply, done) => {
+    if (
+      !forwardedWarned &&
+      trustProxy === false &&
+      request.headers['x-forwarded-for'] !== undefined
+    ) {
+      forwardedWarned = true;
+      app.log
+        .child({ component: 'auth' })
+        .warn(
+          { ip: request.ip },
+          'A request carries X-Forwarded-For but KINOSHELF_TRUST_PROXY is not set: every client is counted as the proxy (' +
+            request.ip +
+            '). Set it to the proxy’s address.',
+        );
+    }
+    done();
+  });
   const events = new EventBus();
   logs.subscribe(() => {
     events.emit('logs');
   });
   // Each part of the server logs under its own name, which the System page filters on.
   const noted = (
-    component: 'notify' | 'scan' | 'tmdb' | 'watcher' | 'collections' | 'maintenance',
+    component: 'notify' | 'scan' | 'tmdb' | 'watcher' | 'collections' | 'maintenance' | 'auth',
   ) => app.log.child({ component });
   // What was sent to TMDB: counted by the provider, logged (429, abandoned calls) under `tmdb`.
   const tmdbUsage = tmdbUsageOf(options.database);
@@ -247,17 +293,63 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
   };
   // Where each analysis is, told to the clients at most twice a second (see `ProgressTracker`).
   // A topic of its own: `jobs` makes every list reload, which a scan must not do twice a second.
-  const progress = new ProgressTracker(() => {
-    events.emit('progress');
+  // The library of a job is told with it, when the job scans a typed library: a page of another
+  // library then knows the event is not its own (`scopeOfJobs`, set once the job store exists).
+  let scopeOfJobs: (scope: EventScope | undefined) => EventScope | undefined = (scope) => scope;
+  const progress = new ProgressTracker((scope) => {
+    events.emitIn(scopeOfJobs(scope), 'progress');
   });
   imdbRatings.onChange = () => {
     progress.announce();
   };
-  const undos = new UndoTasks(() => {
-    progress.announce();
+  // How long a job held the event loop, by phase: a request waits behind it (see `LoopMonitor`).
+  const loop = new LoopMonitor((job, phases) => {
+    const worst = Math.max(0, ...phases.map(({ maxMs }) => maxMs));
+    const log = noted('scan');
+    const summary = phases
+      .map(
+        ({ phase, ms, maxMs, p99Ms }) =>
+          `${phase} ${String(ms)} ms (max ${String(maxMs)}, p99 ${String(p99Ms)})`,
+      )
+      .join(', ');
+    const fields = { job, phases };
+    if (worst > LOOP_WARN_MS) {
+      log.warn(fields, `The event loop was held ${String(worst)} ms by a job: ${summary}`);
+    } else {
+      log.debug(fields, `Event loop during a job, worst ${String(worst)} ms: ${summary}`);
+    }
   });
+  progress.onPhase = (job, phase) => {
+    if (phase === 'discover') {
+      loop.begin(job, phase);
+    } else {
+      // The processor is done: what the runner does with the result is the next phase.
+      loop.enter(job, phase === 'end' ? 'store' : phase);
+    }
+  };
+  const undos = new UndoTasks(
+    () => {
+      progress.announce();
+    },
+    (error) => {
+      app.log.error({ error: String(error) }, 'Telling that an undo ended failed');
+    },
+  );
   const collectionSends = new SendTasks(() => {
     progress.announce();
+  });
+  const collectionImages = new CollectionImageStore(
+    options.database,
+    join(options.configDir, 'collection-images'),
+  );
+  const planTasks = new LibraryPlanTasks((libraryId) => {
+    progress.announce({ libraryIds: [libraryId] });
+  });
+  const collectionWrites = new WriteTasks((libraryId) => {
+    progress.announce({ libraryIds: [libraryId] });
+  });
+  const nfoTasks = new NfoTasks((libraryId) => {
+    progress.announce({ libraryIds: [libraryId] });
   });
   // Set once the screen exists (it needs the artwork, built with the routes): a scan that ends
   // asks the media servers whether they created the collections they lacked.
@@ -265,6 +357,51 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
   const entries = new EntryStore(options.database);
   const executions = new ExecutionStore(options.database);
   const jobs = new JobStore(options.database, entries, executions);
+  /**
+   * What an event about a job concerns: the job, and the library it scans when it is organized in
+   * place, or the arrival folder it reads. A transfer of an arrival folder (or a job of a path)
+   * sends files to other libraries, so no library is named for it: the pages of the libraries it
+   * may land in reload as before.
+   */
+  const scopeOfJob = (
+    job: { id: string; libraryId: string | null },
+    task: 'analysis' | 'transfer' = 'analysis',
+  ): EventScope | undefined => {
+    const library = configStore.config.libraries?.find(({ id }) => id === job.libraryId);
+    if (library === undefined) {
+      return undefined;
+    }
+    if (library.type !== undefined) {
+      return { jobIds: [job.id], libraryIds: [library.id] };
+    }
+    return task === 'analysis' ? { jobIds: [job.id], folderIds: [library.id] } : undefined;
+  };
+  scopeOfJobs = (scope) => {
+    if (!scope?.jobIds) {
+      return scope;
+    }
+    const libraryIds = new Set<string>();
+    const folderIds = new Set<string>();
+    for (const id of scope.jobIds) {
+      const job = jobs.get(id);
+      const named = job && scopeOfJob(job);
+      if (named === undefined) {
+        // A job whose files land elsewhere: the libraries it concerns are unknown, so anything.
+        return undefined;
+      }
+      for (const library of named.libraryIds ?? []) {
+        libraryIds.add(library);
+      }
+      for (const folder of named.folderIds ?? []) {
+        folderIds.add(folder);
+      }
+    }
+    return {
+      ...scope,
+      ...(libraryIds.size > 0 && { libraryIds: [...libraryIds] }),
+      ...(folderIds.size > 0 && { folderIds: [...folderIds] }),
+    };
+  };
   const journal = options.journal?.(options.database) ?? new SqliteJournal(options.database);
   const items = new LibraryItemStore(options.database);
   const typedScans = (): LibraryScan[] =>
@@ -287,8 +424,18 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
       reevaluation.touch(libraryId);
     },
   });
-  const matches = new MatchTracker((ended) => {
-    events.emit(...(ended ? (['progress', 'arrivals'] as const) : (['progress'] as const)));
+  const matches = new MatchTracker((ended, entryId) => {
+    if (ended) {
+      // The job of the file says whose list it is (a library's to validate, an arrival folder's).
+      const jobId = entries.get(entryId)?.jobId;
+      const job = jobId === undefined ? undefined : jobs.get(jobId);
+      const scope = job && scopeOfJob(job);
+      events.emitIn({ entryIds: [entryId] }, 'progress');
+      events.emitIn(scope && { ...scope, entryIds: [entryId] }, 'arrivals');
+    } else {
+      // A file at a time: through the limiter of the scans, so a release of 40 files is not 40 events.
+      progress.announce({ entryIds: [entryId] });
+    }
   });
   const service = new Service({
     ...options,
@@ -299,6 +446,12 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
     journal,
     snapshot,
     duplicates: new DuplicateFinder(items),
+    prober: options.prober ?? ffprobe,
+    rescan: (path, libraryId) => {
+      const job = jobs.create(path, false, libraryId, true);
+      events.emitIn(scopeOfJob(job), 'jobs');
+      runner.kick();
+    },
   });
   const history = new History(journal, executions, jobs);
   const plexTvUrl = (options.env.KINOSHELF_PLEX_TV_URL ?? '').trim();
@@ -365,8 +518,12 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
   const reevaluation = new Reevaluation({
     run: (libraryId, progress) => service.reevaluate(libraryId, progress),
     // `progress` wakes the activity panel; `arrivals` the lists, only when a file changed place.
-    announce: (changed) => {
-      events.emit('progress', ...(changed ? (['arrivals'] as const) : []));
+    announce: (changed, libraryId) => {
+      // The run is about one library; what it set aside is anyone's waiting file, so no scope.
+      events.emitIn({ libraryIds: [libraryId] }, 'progress');
+      if (changed) {
+        events.emit('arrivals');
+      }
     },
     onError: (error) => {
       noted('scan').warn(error, 'Could not compare the waiting arrivals with a library');
@@ -381,8 +538,8 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
     onError: (error) => {
       noted('scan').warn(error, 'Could not look for the files of a show');
     },
-    refreshed: () => {
-      events.emit('history');
+    refreshed: (libraryId) => {
+      events.emitIn({ libraryIds: [libraryId] }, 'history');
     },
   });
   const transfer: ExecutionRunner = async (execution) => {
@@ -393,7 +550,10 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
           progress.transferred(execution.id, done, path);
         },
         (total) => {
-          progress.startTransfer(execution.id, total);
+          progress.startTransfer(execution.id, total, execution.jobId);
+        },
+        (written, rows) => {
+          progress.writing(execution.id, written, rows);
         },
       );
     } finally {
@@ -427,8 +587,11 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
       held: (job) => !isLibraryScan(job) && typedScanPending(),
       scanned: async (job) => {
         // Before the snapshot and the notification: a file is planned for the library it goes to.
+        loop.enter(job.id, 'arrivals');
         await service.planArrivals(job);
+        loop.enter(job.id, 'snapshot');
         snapshot.scanned(job);
+        loop.enter(job.id, 'follow-up');
         if (options.retentionDays) {
           forgetReplacedScans(options.database, typedScans());
         }
@@ -438,6 +601,14 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
         }
       },
       idle: () => {
+        // The comparison of the waiting arrivals is part of what a scan costs the loop.
+        const measured = loop.current;
+        if (measured !== undefined) {
+          loop.enter(measured, 'reevaluation');
+          void reevaluation.idle().then(() => {
+            loop.end(measured);
+          });
+        }
         probes.kick();
         completeness.kick();
       },
@@ -445,6 +616,7 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
         notifier.jobDone(job, entries.summary(job.id));
       },
       jobFailed: (job, error) => {
+        loop.end(job.id);
         notifier.jobFailed(job, error);
       },
       executionDone: (job, execution, outcome) => {
@@ -453,8 +625,8 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
       executionFailed: (job, execution, error) => {
         notifier.executionFailed(job, execution, error);
       },
-      changed: (...topics) => {
-        events.emit(...topics);
+      changed: (job, task, ...topics) => {
+        events.emitIn(job && scopeOfJob(job, task), ...topics);
       },
     },
     (error) => {
@@ -465,8 +637,8 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
   const watcher = new FolderWatcher({
     database: options.database,
     submit: (path, apply, libraryId) => {
-      jobs.create(path, apply, libraryId);
-      events.emit('jobs');
+      const job = jobs.create(path, apply, libraryId);
+      events.emitIn(scopeOfJob(job), 'jobs');
       runner.kick();
     },
     log: {
@@ -484,13 +656,19 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
       events.emit('health');
     },
   });
+  const oidc = new OidcClient({
+    config: () => oidcSettings(configStore.config, options.env).config,
+    env: options.env,
+  });
   // What the settings change (a library, Plex) may change the verdict at once.
   events.subscribe((topic) => {
     if (topic === 'settings') {
+      oidc.invalidate();
       void health.check();
       refreshImdb();
     }
   });
+  app.decorate('events', events);
   app.decorate('jobs', runner);
   app.decorate('probes', probes);
   app.decorate('completeness', completeness);
@@ -498,11 +676,12 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
   app.decorate('reevaluation', reevaluation);
   app.decorate('watcher', watcher);
   app.decorate('notifier', notifier);
+  app.decorate('oidc', oidc);
 
   let purgeTimer: NodeJS.Timeout | undefined;
-  let collectionTimer: NodeJS.Timeout | undefined;
   let imdbTimer: NodeJS.Timeout | undefined;
   let closeStreams = (): void => undefined;
+  let closeFeed = (): void => undefined;
   const purge = (): void => {
     const purged = purgeHistory(options.database, {
       olderThanDays: options.retentionDays ?? 0,
@@ -511,6 +690,17 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
     if (purged.jobs > 0) {
       app.log.info(purged, 'Forgot the history of finished jobs');
     }
+    // Images no choice names any more (a choice that failed halfway, two that raced): they only take room.
+    void collectionImages
+      .sweep()
+      .then((removed) => {
+        if (removed > 0) {
+          app.log.info({ removed }, 'Removed collection images no choice names');
+        }
+      })
+      .catch((error: unknown) => {
+        app.log.warn({ error: String(error) }, 'Looking for orphan collection images failed');
+      });
     // Disposable, unlike the history: expired answers go whatever the retention.
     tmdbUsage.prune();
     const expired = new SqliteHttpCache(options.database).prune(Date.now());
@@ -544,18 +734,14 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
     imdbTimer = setInterval(refreshImdb, 3_600_000).unref();
     // Not kept alive by the timer: the process leaves when the server closes.
     purgeTimer = setInterval(purge, 86_400_000).unref();
-    // A media server creates a collection when it scans, which happens without us: look again.
-    collectionTimer = setInterval(() => {
-      retryCollections();
-    }, COLLECTION_RETRY_MS).unref();
   });
   // `preClose` runs before the server waits for its connections: an event stream never ends alone.
   app.addHook('preClose', () => {
+    closeFeed();
     closeStreams();
   });
   app.addHook('onClose', async () => {
     clearInterval(purgeTimer);
-    clearInterval(collectionTimer);
     clearInterval(imdbTimer);
     health.stop();
     tmdbUsage.close();
@@ -630,7 +816,24 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
 
   // Wrong keys, per address, whether typed on the sign-in page or sent as a Bearer token.
   const attempts = new AttemptLimiter();
-  registerSessionRoutes(app, options.database, allowedHosts(options.env), attempts);
+  const oidcRoutes: OidcRoutesContext = {
+    oidc,
+    database: options.database,
+    config: () => configStore.config,
+    env: options.env,
+    attempts,
+    trustProxy: trustProxy !== false,
+    log: noted('auth'),
+  };
+  registerSessionRoutes(
+    app,
+    options.database,
+    allowedHosts(options.env),
+    attempts,
+    oidcButton(oidcRoutes),
+    options.env,
+  );
+  registerOidcPublicRoutes(app, oidcRoutes);
 
   await app.register((api, _options, done) => {
     api.addHook('onRequest', (request, reply, done) => {
@@ -657,7 +860,13 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
           return;
         }
         attempts.failed(request.ip);
-        request.log.warn({ ip: request.ip }, 'Refused a request with a wrong API key');
+        const notice = attempts.refusalNotice();
+        if (notice) {
+          request.log.warn(
+            { ip: request.ip, ...(notice.suppressed > 0 && { suppressed: notice.suppressed }) },
+            'Refused a request with a wrong API key',
+          );
+        }
       }
       // A browser session is only honored with the cookie's own safeguards: a write must come
       // from the UI's origin.
@@ -665,7 +874,7 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
       const safe = request.method === 'GET' || request.method === 'HEAD';
       if (
         token !== undefined &&
-        isValidSession(options.database, token) &&
+        sessionOf(options.database, token) !== undefined &&
         (safe || sameOrigin(request))
       ) {
         done();
@@ -689,6 +898,7 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
       service,
       plexSession,
     });
+    registerOidcProtectedRoutes(api, oidcRoutes);
     registerPlexRoutes(api, { session: plexSession, store: configStore, events });
     registerOnboardingRoutes(api, {
       store: new OnboardingStore(options.database),
@@ -745,14 +955,31 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
         notifier.foldersChanged(folders);
       },
     });
+    const nfoRegenerator = new NfoRegenerator({
+      config: () => options.config,
+      journal,
+      items,
+      store: collectionStore,
+      movie: (tmdbId) => service.movie(tmdbId),
+      seasons: (tmdbId) => service.seasons(tmdbId),
+      imageUrl: (path, size) => service.imageUrl(path, size),
+      showFolder: (library, tmdbId) => {
+        try {
+          return artwork.show(library, tmdbId).folder;
+        } catch {
+          return undefined;
+        }
+      },
+      backupDir: join(options.configDir, 'replaced'),
+      changed: (folders) => {
+        notifier.foldersChanged(folders);
+      },
+    });
     const collectionScreen = new CollectionScreen({
       config: () => options.config,
       items,
       store: collectionStore,
-      images: new CollectionImageStore(
-        options.database,
-        join(options.configDir, 'collection-images'),
-      ),
+      images: collectionImages,
       editor: collectionEditor,
       artwork,
       servers: () => notifier.mediaServers(),
@@ -783,13 +1010,27 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
       config: () => options.config,
       screen: collectionScreen,
       sends: collectionSends,
+      writes: collectionWrites,
+      writeBlocked: () => writeBlocked(),
       events,
     });
+    const tidyTasks = new Map<string, TidyTask>();
+    /** What would move or rewrite the files a regeneration reads and replaces. */
+    const regenerateBlocked = (): boolean =>
+      runner.busy ||
+      undos.anyRunning() ||
+      imdbNfoTasks.task()?.status === 'running' ||
+      collectionWrites.anyRunning() ||
+      nfoTasks.anyRunning() ||
+      [...tidyTasks.values()].some(({ status }) => status === 'running');
     registerLibraryRoutes(api, {
       config: configStore,
+      configDir: options.configDir,
       artwork,
       collections: collectionStore,
       collectionEditor,
+      collectionWrites,
+      writeBlocked: () => writeBlocked(),
       imdbNfo,
       jobs,
       entries,
@@ -798,11 +1039,20 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
       probes,
       completeness,
       seriesFiles: seriesFilesStore,
+      planTasks,
+      planFailed: (libraryId, error) => {
+        noted('scan').warn(
+          { library: libraryId, error: String(error) },
+          'Planning a work again failed',
+        );
+      },
       batch: {
-        planVersions: (jobId, entryIds, screenSize) =>
-          service.planVersions(jobId, entryIds, screenSize),
-        commitVersions: (ready) => {
-          service.commitVersions(ready);
+        planVersions: (jobId, targets, screenSize, onProgress) =>
+          service.planVersions(jobId, targets, screenSize, onProgress),
+        planLive: (jobId, libraryId, targets, onProgress) =>
+          service.planLive(jobId, libraryId, targets, onProgress),
+        commitPlans: (ready) => {
+          service.commitPlans(ready);
         },
         dryRun: (jobId, entryIds, overrides) => service.dryRun(jobId, entryIds, overrides),
         enqueue: (jobId, entryIds) => service.enqueue(jobId, entryIds),
@@ -810,6 +1060,14 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
       details: (kind, id) => service.details(kind, id),
       events,
       runner,
+      busy: () =>
+        runner.busy ||
+        undos.anyRunning() ||
+        nfoTasks.anyRunning() ||
+        [...tidyTasks.values()].some(({ status }) => status === 'running'),
+      nfoRegenerator,
+      nfoTasks,
+      regenerateBlocked: () => regenerateBlocked(),
       presentJob: jobPresenter({ jobs, entries, executions, progress }),
       progress,
     });
@@ -819,7 +1077,36 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
       items,
       events,
     });
-    registerWatchRoutes(api, watcher);
+    // One check at a time, in the background: it reads the disk for each waiting file.
+    let sweeping = false;
+    registerWatchRoutes(api, watcher, () => {
+      if (sweeping) {
+        return;
+      }
+      sweeping = true;
+      const folders = new Set<string | null>();
+      void service
+        .setAsideGone(undefined, folders)
+        .then((count) => {
+          if (count > 0) {
+            noted('watcher').info(`Set aside ${String(count)} waiting file(s) gone from the disk`);
+            // Only the arrival lists changed: the folders it took files from, or anything when a
+            // file belonged to none (a path sent by hand).
+            events.emitIn(
+              folders.has(null)
+                ? undefined
+                : { folderIds: [...folders].filter((id) => id !== null) },
+              'arrivals',
+            );
+          }
+        })
+        .catch((error: unknown) => {
+          noted('watcher').warn(error, 'Could not check the waiting files against the disk');
+        })
+        .finally(() => {
+          sweeping = false;
+        });
+    });
     const report = (): Promise<HealthReport> =>
       healthReport({
         health,
@@ -841,7 +1128,6 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
       report,
     });
     registerTmdbRoutes(api, tmdbUsage);
-    const tidyTasks = new Map<string, TidyTask>();
     const databaseTasks = new DatabaseTasks({
       log: noted('maintenance'),
       database: options.database,
@@ -858,12 +1144,36 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
       busy: () =>
         runner.busy ||
         undos.anyRunning() ||
+        collectionWrites.anyRunning() ||
+        nfoTasks.anyRunning() ||
         [...tidyTasks.values()].some(({ status }) => status === 'running'),
     });
+    /** Files of the libraries are being rewritten or moved by a maintenance task. */
+    const rewriting = (): boolean =>
+      imdbNfoTasks.task()?.status === 'running' ||
+      collectionWrites.anyRunning() ||
+      nfoTasks.anyRunning() ||
+      [...tidyTasks.values()].some(({ status }) => status === 'running');
+    /** What would rewrite the very files a change of collection rewrites. */
+    const writeBlocked = (): boolean =>
+      undos.anyRunning() ||
+      imdbNfoTasks.task()?.status === 'running' ||
+      nfoTasks.anyRunning() ||
+      [...tidyTasks.values()].some(({ status }) => status === 'running');
+    const tidyBlocked = (): boolean =>
+      runner.busy ||
+      undos.anyRunning() ||
+      imdbNfoTasks.task()?.status === 'running' ||
+      nfoTasks.anyRunning() ||
+      collectionWrites.anyRunning();
     const replaced = new ReplacedFiles({
       log: noted('maintenance'),
       database: options.database,
       dir: join(options.configDir, 'replaced'),
+      libraryDirs: () =>
+        (configStore.config.libraries ?? [])
+          .filter(({ type }) => type !== undefined)
+          .map(({ source }) => join(source, REPLACED_DIRECTORY)),
       progress,
       busy: () => runner.busy || undos.anyRunning(),
       days: () => configStore.config.replacedRetentionDays ?? DEFAULT_REPLACED_RETENTION_DAYS,
@@ -883,6 +1193,7 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
       events,
       progress,
       tidyTasks,
+      tidyBlocked,
       configDir: options.configDir,
     });
     // Every background task in one list, for the panel the web shows on every page.
@@ -896,14 +1207,16 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
       maintenanceSource({ databaseTasks, replaced }),
       imdbSource(imdbRatings, imdbNfoTasks),
       collectionSendSource(collectionSends, () => configStore.config),
+      collectionWriteSource(collectionWrites, () => configStore.config),
+      nfoRegenerateSource(nfoTasks, () => configStore.config),
+      libraryPlanSource(planTasks, () => configStore.config),
     ]);
     // A task is only known to have run if someone looked while it did, and a short one is over
-    // before the web asks: the server looks itself whenever something moves.
-    events.subscribe((topic) => {
-      if (topic === 'progress' || topic === 'jobs' || topic === 'history') {
-        activity.list();
-      }
-    });
+    // before a client asks: the feed looks itself whenever something moves, and sends the list.
+    const activityFeed = new ActivityFeed(activity, events);
+    closeFeed = () => {
+      activityFeed.close();
+    };
     registerActivityRoutes(api, activity);
     registerLogRoutes(api, {
       logs,
@@ -934,9 +1247,11 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
         );
       },
       events,
+      scopeOfJob: (job) => scopeOfJob(job),
       history,
       progress,
       undos,
+      rewriting,
     });
     done();
   });

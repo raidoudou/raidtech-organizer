@@ -1,14 +1,14 @@
 import { basename } from 'node:path';
-import type { PlanItem } from '@kinoshelf/core';
+import { BATCH_TYPES, type PlanItem } from '@kinoshelf/core';
 import type { FastifyInstance } from 'fastify';
 import { ApiError } from './api-error.js';
 import { toCandidate, type CandidateBody } from './candidate-body.js';
-import { isSystemPath } from './system-paths.js';
+import { isSystemFolder } from './system-paths.js';
 import { workKindOf, type ArrivalState, type Entry, type EntryStore } from './entries.js';
 import { resolutionOf } from './library-items.js';
-import type { EventBus } from './events.js';
+import type { EventBus, EventScope } from './events.js';
 import type { Execution, ExecutionStore } from './executions.js';
-import type { History } from './history.js';
+import type { Activity, ActivityType, History } from './history.js';
 import type { Job, JobStore } from './jobs.js';
 import type { ProgressTracker } from './progress.js';
 import type { UndoTasks } from './undo-tasks.js';
@@ -25,7 +25,9 @@ import {
   jobSchema,
   matchBodySchema,
   notificationTestSchema,
+  MAX_HISTORY_OFFSET,
   paging,
+  pathString,
   previewSchema,
   sizeSchema,
   undoStateSchema,
@@ -46,9 +48,13 @@ export interface RouteContext {
   /** An undo took files back: the media servers are asked to look at the folders again. */
   readonly reverted?: (report: UndoReport) => void;
   readonly events: EventBus;
+  /** What an event about a job concerns: its library or arrival folder; none when unknown. */
+  readonly scopeOfJob: (job: Job) => EventScope | undefined;
   readonly history: History;
   readonly progress: ProgressTracker;
   readonly undos: UndoTasks;
+  /** A task rewrites or moves files of the libraries (a tidy-up, a change of NFO): an undo would race it. */
+  readonly rewriting: () => boolean;
 }
 
 function presentPlan(item: PlanItem | null) {
@@ -223,7 +229,9 @@ function presentArrival(
     year: entry.parsed.year ?? null,
     sourceId: job?.libraryId ?? null,
     destination,
-    destinationOptions: service.destinationOptions(entry).map(({ id, name }) => ({ id, name })),
+    destinationOptions: service
+      .destinationOptions()
+      .map(({ id, name, type }) => ({ id, name, type, anime: service.isAnimeLibrary(id) })),
     reason: entry.reason,
     candidates: entry.candidates,
     // The files of the release TMDB has no season and episode for: what keeps the choice under the
@@ -273,6 +281,7 @@ export function jobPresenter(
     // The transfer going on (whoever's it is) while this job waits behind it.
     transfer: job.status === 'queued' ? (ctx.progress.runningTransfer() ?? null) : null,
     settings: ctx.jobs.settings(job.id) ?? null,
+    leftOut: ctx.jobs.leftOut(job.id),
     // Only while it runs: in memory, never stored.
     progress: ctx.progress.of(job.id) ?? null,
   });
@@ -282,6 +291,12 @@ export function jobPresenter(
 export function registerRoutes(api: FastifyInstance, ctx: RouteContext): void {
   const { jobs, entries, service, runner, notifier, events, history } = ctx;
   const presentJob = jobPresenter(ctx);
+  /** The list a file belongs to (its job's library or arrival folder), and the file itself. */
+  const scopeOfEntry = (entry: Entry): EventScope | undefined => {
+    const job = jobs.get(entry.jobId);
+    const scope = job && ctx.scopeOfJob(job);
+    return scope && { ...scope, entryIds: [entry.id] };
+  };
   const idParams = { type: 'object', properties: { id: { type: 'string' } } } as const;
   const dryRunBody = {
     type: 'object',
@@ -304,9 +319,8 @@ export function registerRoutes(api: FastifyInstance, ctx: RouteContext): void {
           additionalProperties: false,
           properties: {
             path: {
-              type: 'string',
-              pattern: '^/',
-              maxLength: 4096,
+              ...pathString,
+              pattern: '^/[^\\u0000]*$',
               description: 'Absolute path; not `/`, `/proc`, `/sys` nor `/dev` (422)',
             },
             apply: { type: 'boolean', default: false },
@@ -321,8 +335,8 @@ export function registerRoutes(api: FastifyInstance, ctx: RouteContext): void {
         },
       },
     },
-    (request, reply) => {
-      if (isSystemPath(request.body.path)) {
+    async (request, reply) => {
+      if (await isSystemFolder(request.body.path)) {
         throw new ApiError(422, 'fs.system-folder', { path: request.body.path });
       }
       const job = jobs.create(request.body.path, request.body.apply ?? false);
@@ -368,12 +382,16 @@ export function registerRoutes(api: FastifyInstance, ctx: RouteContext): void {
       if (!runner.cancel(job.id)) {
         throw new ApiError(409, 'job.not-cancellable');
       }
-      events.emit('jobs');
-      return reply.code(202).send(presentJob(jobs.get(job.id) ?? job));
+      const after = jobs.get(job.id) ?? job;
+      // A job that was running ends by itself, and says so then: nothing has changed yet.
+      if (after.status !== 'running') {
+        events.emitIn(ctx.scopeOfJob(job), 'jobs');
+      }
+      return reply.code(202).send(presentJob(after));
     },
   );
 
-  api.get<{ Querystring: Paging & { state?: ArrivalState } }>(
+  api.get<{ Querystring: Paging & { state?: ArrivalState; source?: string } }>(
     '/api/arrivals',
     {
       schema: {
@@ -386,10 +404,12 @@ export function registerRoutes(api: FastifyInstance, ctx: RouteContext): void {
           '(matched with confidence, but the analysis did not transfer it: `apply` is off; ' +
           '`POST /api/plans/{id}/execute` starts it). Each file says where it would go (`destination`) and the libraries it could go to instead. `total` counts ' +
           'every file of the filter, for the badge of the navigation, and `counts` every state; `limit` ' +
-          'and `offset` count releases.',
+          'and `offset` count releases. `source` (the id of an arrival folder) lists that folder alone, ' +
+          '`total` and `counts` included; an id that is not an arrival folder lists nothing.',
         querystring: {
           type: 'object',
           properties: {
+            source: { type: 'string' },
             state: { type: 'string', enum: ['ready', 'review', 'unrecognized', 'present'] },
             ...paging,
           },
@@ -398,7 +418,7 @@ export function registerRoutes(api: FastifyInstance, ctx: RouteContext): void {
       },
     },
     (request) => {
-      const { state, limit, offset } = request.query;
+      const { state, source, limit, offset } = request.query;
       // The files of a page share a handful of jobs: each is read once.
       const known = new Map<string, Job | undefined>();
       const jobOf = (id: string): Job | undefined => {
@@ -412,11 +432,17 @@ export function registerRoutes(api: FastifyInstance, ctx: RouteContext): void {
       const presentOf = presentEpisodesOf(releases);
       const sources = service.arrivalFolders();
       const arrivalIds = sources.map(({ id }) => id);
-      const page = entries.arrivals({ arrivalIds, ...(state && { state }), limit, offset });
+      const page = entries.arrivals({
+        arrivalIds,
+        ...(source !== undefined && { source }),
+        ...(state && { state }),
+        limit,
+        offset,
+      });
       const states = entries.statesOf(page.entries.map(({ id }) => id));
       return {
         total: page.total,
-        counts: entries.arrivalCounts(arrivalIds),
+        counts: entries.arrivalCounts(arrivalIds, source),
         sources: sources.map(({ id, name, source }) => ({ id, name, path: source })),
         items: page.entries.map((entry) =>
           presentArrival(entry, service, jobOf, unknownOf, presentOf, states),
@@ -615,7 +641,7 @@ export function registerRoutes(api: FastifyInstance, ctx: RouteContext): void {
     },
     (request) => {
       const entry = service.ignore(request.params.id);
-      events.emit('arrivals');
+      events.emitIn(scopeOfEntry(entry), 'arrivals');
       return presentEntry(entry);
     },
   );
@@ -677,14 +703,15 @@ export function registerRoutes(api: FastifyInstance, ctx: RouteContext): void {
     (request) => ({ restored: service.restoreIgnored(request.body.paths) }),
   );
 
-  api.post<{ Body: { ids?: string[]; state?: ArrivalState } }>(
+  api.post<{ Body: { ids?: string[]; state?: ArrivalState; source?: string } }>(
     '/api/entries/ignore',
     {
       schema: {
         summary: 'Set many files aside at once',
         description:
           'Either `ids` (files, each with the rest of its release) or `state` (every file of that ' +
-          'Arrivals state, the ones the page has not loaded included): both or neither is a 422. ' +
+          'Arrivals state, the ones the page has not loaded included, of one arrival folder when `source` ' +
+          'is given): both or neither is a 422. ' +
           'Files a transfer waiting or running holds are left alone and counted in `held`. One ' +
           'write, one `arrivals` event.',
         body: {
@@ -693,6 +720,7 @@ export function registerRoutes(api: FastifyInstance, ctx: RouteContext): void {
           properties: {
             ids: { type: 'array', items: { type: 'string' }, maxItems: 100000 },
             state: { type: 'string', enum: ['ready', 'review', 'unrecognized', 'present'] },
+            source: { type: 'string' },
           },
         },
         response: {
@@ -707,12 +735,14 @@ export function registerRoutes(api: FastifyInstance, ctx: RouteContext): void {
       },
     },
     (request) => {
-      const { ids, state } = request.body;
+      const { ids, state, source } = request.body;
       if ((ids === undefined) === (state === undefined)) {
         throw new ApiError(422, 'request.invalid', { detail: 'send either ids or state' });
       }
       const result = service.ignoreMany(
-        ids === undefined ? { state: state ?? 'present' } : { ids },
+        ids === undefined
+          ? { state: state ?? 'present', ...(source !== undefined && { source }) }
+          : { ids },
       );
       if (result.ignored > 0) {
         events.emit('arrivals');
@@ -753,6 +783,38 @@ export function registerRoutes(api: FastifyInstance, ctx: RouteContext): void {
   );
 
   api.post<{ Params: { id: string } }>(
+    '/api/entries/:id/accept-episodes',
+    {
+      schema: {
+        summary: 'Accept the episodes of a release that TMDB does not list',
+        description:
+          'The files of the release (and series) whose season and episode TMDB lacks: they are kept ' +
+          'for the series, and the next scans match them as if TMDB listed them (a season TMDB lacks ' +
+          'entirely is accepted whole). The warning goes; the file is still validated as usual. ' +
+          '409 `queue.no-unknown-episode` when no file of the release has one, `queue.entry-held` ' +
+          'when a transfer holds one.',
+        params: idParams,
+        response: {
+          200: {
+            type: 'object',
+            required: ['accepted'],
+            properties: { accepted: { type: 'integer' } },
+          },
+          401: errorSchema,
+          404: errorSchema,
+          409: errorSchema,
+        },
+      },
+    },
+    (request) => {
+      const result = service.acceptUnknownEpisodes(request.params.id);
+      const entry = entries.get(request.params.id);
+      events.emitIn(entry && scopeOfEntry(entry), 'arrivals');
+      return result;
+    },
+  );
+
+  api.post<{ Params: { id: string } }>(
     '/api/entries/:id/process',
     {
       schema: {
@@ -767,7 +829,7 @@ export function registerRoutes(api: FastifyInstance, ctx: RouteContext): void {
     },
     (request) => {
       const entry = service.processAnyway(request.params.id);
-      events.emit('arrivals');
+      events.emitIn(scopeOfEntry(entry), 'arrivals');
       return presentEntry(entry);
     },
   );
@@ -816,7 +878,14 @@ export function registerRoutes(api: FastifyInstance, ctx: RouteContext): void {
     },
   );
 
-  api.get<{ Querystring: Paging & { all?: boolean } }>(
+  api.get<{
+    Querystring: Paging & {
+      type?: ActivityType;
+      status?: Activity['status'];
+      since?: string;
+      until?: string;
+    };
+  }>(
     '/api/history',
     {
       schema: {
@@ -824,10 +893,23 @@ export function registerRoutes(api: FastifyInstance, ctx: RouteContext): void {
         description:
           'A batch is a line of its own (the CLI makes some too, without a job); a job is one only ' +
           'when it has no batch yet: still waiting, running, or failed. A job that finished and ' +
-          'moved nothing is `routine`: left out unless `all` is set, and never deleted by that.',
+          'moved nothing is `routine`: left out unless `type` is `analysis`, and never deleted by that. ' +
+          '`type` keeps the batches of that type, or the jobs for `analysis`, `status` ' +
+          'the lines in that state, `since` (included) and `until` (excluded) the lines made in a ' +
+          'period.',
         querystring: {
           type: 'object',
-          properties: { ...paging, all: { type: 'boolean', default: false } },
+          properties: {
+            ...paging,
+            offset: { ...paging.offset, maximum: MAX_HISTORY_OFFSET },
+            type: { type: 'string', enum: [...BATCH_TYPES, 'analysis'] },
+            status: {
+              type: 'string',
+              enum: ['queued', 'running', 'done', 'undone', 'failed', 'cancelled'],
+            },
+            since: { type: 'string', format: 'date-time' },
+            until: { type: 'string', format: 'date-time' },
+          },
         },
         response: {
           200: {
@@ -844,9 +926,12 @@ export function registerRoutes(api: FastifyInstance, ctx: RouteContext): void {
     },
     (request) =>
       history.activity({
-        all: request.query.all ?? false,
         limit: request.query.limit,
         offset: request.query.offset,
+        ...(request.query.type !== undefined && { type: request.query.type }),
+        ...(request.query.status !== undefined && { status: request.query.status }),
+        ...(request.query.since !== undefined && { since: request.query.since }),
+        ...(request.query.until !== undefined && { until: request.query.until }),
       }),
   );
 
@@ -876,7 +961,10 @@ export function registerRoutes(api: FastifyInstance, ctx: RouteContext): void {
           'not undone yet can be, not only the last (a move goes back where it came from). Each ' +
           'file is checked as it is now: whatever a later batch moved on or took the place of is ' +
           'skipped and reported, never forced. `dryRun` only checks. 409 `batch.undo-in-progress` ' +
-          'while a task of this batch runs, 409 `batch.already-undone`.',
+          'while a task of this batch runs, 409 `batch.another-undo-running` while one of another batch ' +
+          'does, 409 `batch.already-undone`, 409 `batch.maintenance-running` while a tidy-up or a rewrite ' +
+          'of NFO runs, 409 `batch.execution-running` ' +
+          'while the batch is still being written.',
         params: idParams,
         body: dryRunBody,
         response: { 202: undoTaskSchema, 401: errorSchema, 404: errorSchema, 409: errorSchema },
@@ -888,7 +976,23 @@ export function registerRoutes(api: FastifyInstance, ctx: RouteContext): void {
       if (ctx.undos.isRunning(id)) {
         throw new ApiError(409, 'batch.undo-in-progress');
       }
+      // Two undos read the disk, then act, across awaits: on batches that touched the same file
+      // (one moved it, a later one moved it on) they would trip over each other.
+      if (ctx.undos.anyRunning()) {
+        throw new ApiError(409, 'batch.another-undo-running');
+      }
       service.assertUndoable(id);
+      // A tidy-up or a rewrite of NFO journals its files as it goes, and may be moving the very ones
+      // an undo would read: it is refused, as a batch still being written is.
+      if (ctx.rewriting()) {
+        throw new ApiError(409, 'batch.maintenance-running');
+      }
+      // The executor journals each file as it finishes: undoing now would mark the later ones
+      // undone without reverting them, and race with the files still being written.
+      const running = ctx.executions.ofBatch(id)?.status;
+      if (running === 'queued' || running === 'running') {
+        throw new ApiError(409, 'batch.execution-running');
+      }
       const task = ctx.undos.start(
         id,
         dryRun,

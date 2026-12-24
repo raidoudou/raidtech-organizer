@@ -37,9 +37,12 @@ Kinoshelf's guarantees hold in every screen, the CLI and the API:
 - a preview before every write;
 - an existing file is **never overwritten**: the planner flags it, the executor checks it again right
   before writing, and the file primitives refuse to replace (the only overwrites are the explicit,
-  journaled ones, such as changing an image, which sets the old file aside);
+  journaled ones, such as changing an image, which sets the old file aside). A library can be told to
+  [replace a video when a better one arrives](2-libraries.md#replacing-a-file-with-a-better-one), off by
+  default;
 - no silent copy when a hardlink is impossible: it fails with an explicit error;
-- every batch can be undone, and a file that changed since is left alone.
+- every batch can be undone, and a file that changed since is left alone (a replaced video a library was
+  told not to keep is the one thing that cannot come back).
 
 ## Two kinds of folders
 
@@ -92,7 +95,9 @@ place never lands here. The files are in four states:
   because the analysis only reads. That is what a watched folder or a scan does while the setting
   "Transfer what is identified with confidence" is off. **Transfer** runs the plan as it is, or pick
   another candidate, library or size and **Validate** instead; **Transfer all the files that are
-  ready** (at the top) starts them all, even those the list has not loaded yet.
+  ready** (at the top) starts them all, even those the list has not loaded yet. In a library that
+  [replaces its files](2-libraries.md#replacing-a-file-with-a-better-one), a better file is here too, with
+  the name of the one it replaces.
 - **To validate**: Kinoshelf could not place the file with confidence, or a conflict or a failed
   transfer needs a look.
 - **Not recognized**: nothing was found.
@@ -107,6 +112,12 @@ place never lands here. The files are in four states:
   of a series moves here only when **every** episode is already there; otherwise it stays where it was,
   and its panel lists the episodes already in the library, with **Ignore the files already there** to set
   aside only those and keep the others to transfer.
+
+With **several arrival folders**, an **Arrival folder** menu above the states lists one folder at a time
+(**All folders** by default). The choice is kept in the address, and the counts and every action of the tab
+then apply to that folder alone: **Transfer all the files that are ready**, **Ignore all the files already in
+the library**, **Check now**, **Analyse everything again** and **Detect the files already in the libraries**
+(which reads only the libraries that folder sends to). With a single folder the menu is not shown.
 
 Tick the box of one or more releases (or **Select all** for the page) to **Ignore** them together, or to
 **Transfer** them when every one is ready. A release counts for all its files; one a transfer is still
@@ -139,14 +150,19 @@ choice would give. When the best candidate is under 100 %, the panel says **why*
 type differs, the country or the installment number (`Part 2`) does not match, another candidate is almost as
 good, or an id in the name points elsewhere. When TMDB lacks the season and episode of some files of the series, the panel lists
 them grouped by season, with a link to each season on TMDB (or says the season does not exist there): a
-perfect title still waits for validation, because the numbering may differ.
+perfect title still waits for validation, because the numbering may differ. **Accept as is** keeps
+those episodes for the series (a season TMDB lacks is accepted whole, so an episode arriving later is covered): the
+next scans match them instead of sending them back to review, whichever folder they come in by. It does not validate
+the files, and an acceptance cannot be taken back from the interface yet.
 
 ![The Arrivals tab: files ready to transfer, with the TMDB candidate and the destination](images/arrivals.png#gh-dark-mode-only)
 ![The Arrivals tab: files ready to transfer, with the TMDB candidate and the destination](images/arrivals-light.png#gh-light-mode-only)
 
 - **Validate** sends the file to the library you pick (by default the one of its kind in the arrival
-  folder's `into`; any library of the work's kind otherwise). The choice is for that file and the
-  release mates that follow it: the next arrival of the same work takes the folder's `into` again.
+  folder's `into`; any library of the work's kind otherwise). The menu follows the candidate you pick, not
+  the name's reading: a film that the name makes look like an episode can still go to a movie library. The choice
+  is for that file and the release mates that follow it: the next arrival of the same work takes the folder's
+  `into` again. When a name cannot be built, the panel gives the reason (a missing value, an unreadable file…).
   Validation runs in the background (the row says "Validating… 3/20").
 - **Ignore** sets the file or its release aside, and the next scans leave it out (the episodes of its
   release that only wait to be renamed are still read). Settings › [Ignored files](#ignored-files)
@@ -161,7 +177,9 @@ perfect title still waits for validation, because the numbering may differ.
 - **Check now**, at the top of the tab, scans the watched folders without waiting for files to settle
   (disabled when no folder is watched).
 - **Analyse everything again** starts over: every file of the downloads folders is analysed again, except
-  those already waiting here. Useful after emptying a library.
+  those already waiting here. It also sets aside, in the background, the waiting files that are no longer on
+  the disk (moved or deleted by hand, or by another tool); a file that is back is found again. Nothing is
+  touched when the arrival folder itself cannot be reached (an unmounted share). Useful after emptying a library.
 
 How a download gets here is explained in [Getting downloads in](4-getting-downloads-in.md).
 
@@ -174,14 +192,22 @@ One list for what Kinoshelf did:
   instance to add a rating, reads "NFO replaced", and undoing the batch puts the old file back);
 - a **job** is a line only while it has no batch: waiting, running, failed or cancelled, with its cause, the
   settings it ran with and **Send again**. A job that made a batch is folded into it.
-- Analyses that finished and moved nothing are hidden until you tick **Show every analysis**. They
+- Analyses that finished and moved nothing are hidden until you choose the **Analysis** type. They
   stay in the database until the daily purge (see [Retention](#retention)), but the journal is never
   purged: any batch stays undoable.
+
+Lines are grouped by day, under a header that folds. Each batch says what it did (“3 NFO · 2 images”)
+and carries a type: **Transfer**, **Metadata written** (files that were missing), **NFO rewritten**,
+**Images replaced** or **Tidy-up**. Narrow the list with the **Type** menu (its **Analysis** entry lists
+the jobs instead of the batches), the **Status** menu (done, undone, failed) and the **From** / **To**
+days. **Clear the filters** puts everything back. The filters are in the address, so a link opens the
+page already filtered.
 
 **Undo** shows what would be restored (a check first), then asks for confirmation, and runs in the
 background with a progress bar you can leave and come back to. A file moved or replaced since the
 batch is left alone, a copy or hardlink whose original is gone is kept (it is the only one left),
-the metadata files the batch wrote are removed, and the folders it created are pruned.
+the metadata files the batch wrote are removed, and the folders it created are pruned. A batch whose
+transfer is still being written cannot be undone yet: wait for it to end. One undo runs at a time: while one runs, another batch's undo is refused.
 
 The selected line is in the address (`/history/<id>`), so you can link to it.
 
@@ -192,7 +218,7 @@ The selected line is in the address (`/history/<id>`), so you can link to it.
 
 At the bottom right of every page, a pill says how many tasks run in the background. It unfolds to a
 line per task: title, phase, progress bar, current file and a link to where it is followed; a running scan has a **Cancel** button. It lists
-scans, transfers, undos, arrival validations, tidy-ups, database backup and compaction, emptying
+scans, transfers, undos, arrival validations, the preview of Organize, Complete and Add the version, tidy-ups, database backup and compaction, emptying
 `replaced/`, sending collection images, downloading IMDb's ratings and adding them to the NFO. A finished task stays a few seconds (ten minutes when it
 failed) and can be closed by hand. A watched folder queues one scan per release, so the scans of one folder that went well fold into a
 single line (the one running, else the latest) that counts them; a failed one stays apart, with its own cause.
@@ -218,9 +244,10 @@ API refuses to change it.
 
 Libraries (your final files) and downloads folders (the files to put away), added with a server-side path picker (a browser cannot see the
 server's disk, and in Docker only mounted folders exist). A library sets its own names (the two namings, or **Custom masks**: see
-[Output options](5-output-options.md#custom-masks)), metadata options and threshold; an downloads folder sets its mode (copy, hardlink, move), its destination
+[Output options](5-output-options.md#custom-masks)), metadata options, threshold and whether it
+[replaces its files](2-libraries.md#replacing-a-file-with-a-better-one); a downloads folder sets its mode (copy, hardlink, move), its destination
 libraries and whether it is watched. Ids are generated from the name and never change; two
-libraries cannot share a source, nor contain one another. A library an downloads folder points at cannot be deleted.
+libraries cannot share a source, nor contain one another. A library that a downloads folder points at cannot be deleted.
 
 ### Folder watching
 

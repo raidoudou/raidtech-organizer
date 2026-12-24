@@ -3,6 +3,7 @@ import { Database } from '@kinoshelf/core';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { migrated } from '../src/database.js';
+import { ExecutionStore } from '../src/executions.js';
 import type { JournalEntry, MovieDetails } from '@kinoshelf/core';
 import type { EntryStore } from '../src/entries.js';
 import type { JobStore } from '../src/jobs.js';
@@ -416,7 +417,7 @@ describe('GET /api/libraries/:id/items', () => {
     expect((await list(h, '?state=review')).items.map((i) => i.path)).toEqual([guess.path]);
 
     // Its page does not list the placed film among its versions either.
-    const page = await h.request('GET', `/api/libraries/films/items/${waiting.id}`);
+    const page = await h.request('GET', `/api/libraries/films/items/${waiting.id}/files`);
     expect(page.json<{ versions: unknown[] }>().versions).toHaveLength(1);
   });
 
@@ -562,6 +563,9 @@ describe('GET /api/libraries/:id/items/:itemId', () => {
     runtime: number | null;
     genres: string[];
     posterPath: string | null;
+  }
+
+  interface FilesBody {
     file: {
       video: string | null;
       audio: string | null;
@@ -575,21 +579,26 @@ describe('GET /api/libraries/:id/items/:itemId', () => {
   const itemOf = async (
     h: Awaited<ReturnType<typeof scanned>>['h'],
     path: string,
-  ): Promise<ItemBody | undefined> => {
+    part = '',
+  ): Promise<unknown> => {
     const list = (await h.request('GET', '/api/libraries/films/items')).json<{
       items: { id: string; path: string }[];
     }>();
     const id = list.items.find((item) => item.path === path)?.id;
-    const response = await h.request('GET', `/api/libraries/films/items/${id ?? 'unknown'}`);
-    return response.statusCode === 200 ? response.json<ItemBody>() : undefined;
+    const response = await h.request('GET', `/api/libraries/films/items/${id ?? 'unknown'}${part}`);
+    return response.statusCode === 200 ? response.json<unknown>() : undefined;
   };
 
-  it('adds the work and the file to the item', async () => {
+  it('adds the work to the item, and the file apart', async () => {
     const { h, dune } = await scanned();
-    expect(await itemOf(h, dune)).toMatchObject({
+    expect((await itemOf(h, dune)) as ItemBody).toMatchObject({
       title: 'Dune',
       genres: [],
       overview: null,
+    });
+    // What ffprobe reads is asked apart, so the page does not wait for a probe.
+    expect(await itemOf(h, dune)).not.toHaveProperty('file');
+    expect((await itemOf(h, dune, '/files')) as FilesBody).toMatchObject({
       file: {
         video: 'h264',
         audio: 'aac 2.0',
@@ -603,7 +612,7 @@ describe('GET /api/libraries/:id/items/:itemId', () => {
 
   it('is answered even when the file cannot be read, or the work is unknown', async () => {
     const { h, mystery } = await scanned();
-    expect(await itemOf(h, mystery)).toMatchObject({ title: 'Mystery Home Video' });
+    expect((await itemOf(h, mystery)) as ItemBody).toMatchObject({ title: 'Mystery Home Video' });
   });
 
   it('answers 404 for an item that is not in the library', async () => {
@@ -646,7 +655,7 @@ describe('probing after a scan', () => {
 
 describe('POST /api/libraries/:id/execute', () => {
   const dryRun = (h: Awaited<ReturnType<typeof scanned>>['h'], items: string[]) =>
-    h.request('POST', '/api/libraries/films/execute', { items, dryRun: true });
+    h.select('films', { items, dryRun: true });
 
   it('previews a selection, then renames and completes it under one batch', async () => {
     const { h, store, root, dune, alien } = await scanned();
@@ -668,7 +677,7 @@ describe('POST /api/libraries/:id/execute', () => {
     // Nothing was written.
     expect(store.get('films', dune)?.state).toBe('rename');
 
-    const run = await h.request('POST', '/api/libraries/films/execute', {
+    const run = await h.select('films', {
       items: [itemId(dune), itemId(alien)],
     });
     expect(run.statusCode).toBe(202);
@@ -685,7 +694,7 @@ describe('POST /api/libraries/:id/execute', () => {
 
   it('completes an item alone, and leaves the others as they were', async () => {
     const { h, store, dune, alien } = await scanned();
-    const run = await h.request('POST', '/api/libraries/films/execute', { items: [itemId(alien)] });
+    const run = await h.select('films', { items: [itemId(alien)] });
     expect(run.statusCode).toBe(202);
     await h.app.jobs.idle();
     expect(store.get('films', alien)).toMatchObject({ nfo: true });
@@ -694,7 +703,7 @@ describe('POST /api/libraries/:id/execute', () => {
 
   it('counts an item completed in place as done: its video was never to move', async () => {
     const { h, store, alien } = await scanned('nfo', { images: true });
-    await h.request('POST', '/api/libraries/films/execute', { items: [itemId(alien)] });
+    await h.select('films', { items: [itemId(alien)] });
     await h.app.jobs.idle();
 
     expect(store.get('films', alien)).toMatchObject({ nfo: true, poster: true });
@@ -709,7 +718,7 @@ describe('POST /api/libraries/:id/execute', () => {
     // The NFO cannot be written beside the video.
     await chmod(dirname(alien), 0o500);
     try {
-      await h.request('POST', '/api/libraries/films/execute', { items: [itemId(alien)] });
+      await h.select('films', { items: [itemId(alien)] });
       await h.app.jobs.idle();
     } finally {
       await chmod(dirname(alien), 0o700);
@@ -734,37 +743,35 @@ describe('POST /api/libraries/:id/execute', () => {
     expect(none.json()).toEqual({ error: { code: 'library.nothing-to-do' } });
 
     // Run once: a second request finds nothing executable.
-    await h.request('POST', '/api/libraries/films/execute', { items: [itemId(dune)] });
+    await h.select('films', { items: [itemId(dune)] });
     await h.app.jobs.idle();
     expect((await dryRun(h, [itemId(dune)])).statusCode).toBe(409);
   });
 
   it('refuses to queue again an item a batch still holds', async () => {
-    const { h, dune, alien } = await scanned();
-    const first = await h.request('POST', '/api/libraries/films/execute', {
-      items: [itemId(dune)],
-    });
-    expect(first.statusCode).toBe(202);
-    // The first batch has not ended: the same item, alone or in a bigger selection, is held.
+    const { h, store, jobId, dune, alien } = await scanned();
+    // A batch queued and not yet picked up by the worker: it holds its entry.
+    const held = store.get('films', dune)?.entryId;
+    expect(held).toBeTruthy();
+    new ExecutionStore(h.database).create(jobId, [held as string]);
+    // The same item, alone or in a bigger selection, is held.
     for (const items of [[itemId(dune)], [itemId(dune), itemId(alien)]]) {
-      const again = await h.request('POST', '/api/libraries/films/execute', { items });
+      const again = await h.select('films', { items });
       expect(again.statusCode).toBe(409);
       expect(again.json()).toEqual({ error: { code: 'library.transfer-in-progress' } });
     }
-    // Another item is free, and a preview never writes: both stay allowed.
-    expect((await dryRun(h, [itemId(dune)])).statusCode).toBe(200);
-    expect(
-      (await h.request('POST', '/api/libraries/films/execute', { items: [itemId(alien)] }))
-        .statusCode,
-    ).toBe(202);
+    // Another item is free, and a preview is never held by a batch (it may find the file moved by
+    // then, since it reads the disk as it is: only the hold is what is checked here).
+    expect((await dryRun(h, [itemId(dune)])).json()).not.toEqual({
+      error: { code: 'library.transfer-in-progress' },
+    });
+    expect((await h.select('films', { items: [itemId(alien)] })).statusCode).toBe(202);
     await h.app.jobs.idle();
   });
 
   it('refuses an empty selection', async () => {
     const { h } = await scanned();
-    expect(
-      (await h.request('POST', '/api/libraries/films/execute', { items: [] })).statusCode,
-    ).toBe(400);
+    expect((await h.select('films', { items: [] })).statusCode).toBe(400);
   });
 });
 
@@ -1509,17 +1516,17 @@ describe('the snapshot after an undo', () => {
           { id: 'dl', name: 'Downloads', source: '/dl', into: { movie: 'shows', series: 'shows' } },
         ],
       }),
-      jobs: {} as JobStore,
-      entries: {} as EntryStore,
+      jobs: {} as unknown as JobStore,
+      entries: {} as unknown as EntryStore,
       store,
     });
     return { store, snapshot };
   };
 
-  it('forgets a video that went back to an arrival folder', () => {
+  it('forgets a video that went back to an arrival folder', async () => {
     const { store, snapshot } = setup();
     store.put(row('/lib/Show/Season 01/Show S01E01.mkv'));
-    snapshot.undone([
+    await snapshot.undone([
       journal({
         source: '/dl/Show.S01E01.mkv',
         destination: '/lib/Show/Season 01/Show S01E01.mkv',
@@ -1528,10 +1535,10 @@ describe('the snapshot after an undo', () => {
     expect(store.all('shows')).toEqual([]);
   });
 
-  it('moves a video renamed in place back to where it was, to rename again', () => {
+  it('moves a video renamed in place back to where it was, to rename again', async () => {
     const { store, snapshot } = setup();
     store.put(row('/lib/Show/Season 01/Show S01E01.mkv'));
-    snapshot.undone([
+    await snapshot.undone([
       journal({
         mode: 'move',
         source: '/lib/Show.S01E01.mkv',
@@ -1543,11 +1550,11 @@ describe('the snapshot after an undo', () => {
     ]);
   });
 
-  it('marks only the episode whose NFO went as lacking one', () => {
+  it('marks only the episode whose NFO went as lacking one', async () => {
     const { store, snapshot } = setup();
     store.put(row('/lib/Show/Season 01/Show S01E01.mkv'));
     store.put(row('/lib/Show/Season 01/Show S01E02.mkv', { episode: 2 }));
-    snapshot.undone([
+    await snapshot.undone([
       journal({ kind: 'generated', destination: '/lib/Show/Season 01/Show S01E02.nfo' }),
     ]);
     expect(store.all('shows').map(({ episode, nfo }) => ({ episode, nfo }))).toEqual([

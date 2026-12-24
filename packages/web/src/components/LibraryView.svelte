@@ -3,6 +3,7 @@
   import PanelSheet from './PanelSheet.svelte';
   import { messageOf } from '../lib/errors.js';
   import { onDestroy, untrack } from 'svelte';
+  import { concerns } from '../lib/event-scope.js';
   import { refetchOn } from '../lib/events.svelte.js';
   import { locale, t } from '../lib/i18n.svelte.js';
   import type { Settled } from '../lib/arrivals.js';
@@ -284,7 +285,13 @@
     }
   }
 
-  refetchOn(['jobs', 'arrivals', 'history', 'settings', 'ready'], () => void load());
+  // A job, an arrival or a batch of another library is no reason to read this one again.
+  refetchOn(
+    ['jobs', 'arrivals', 'history', 'settings', 'ready'],
+    () => load(),
+    150,
+    (_topic, data) => concerns(data, { libraryId: library.id }),
+  );
 
   // A running scan moves twice a second: only its progress is read again, not the counts and the
   // list (the `jobs` event reloads them once it ends). One read at a time.
@@ -322,8 +329,18 @@
     }
   }
 
-  // A transfer has no job of its own to read: the page is read again, at the pace of the events.
-  refetchOn(['progress'], () => void (page?.scan ? follow() : load()));
+  // Only what this page shows moves it: its own scan (its progress alone is read), or a transfer
+  // (which has no job of its own to read: the page is read again, at the pace of the events).
+  // Any other task's progress is none of its business. `jobs` says when a transfer begins.
+  refetchOn(
+    ['progress'],
+    () => (page?.scan ? follow() : page?.transfer ? load() : undefined),
+    150,
+    (_topic, data) =>
+      page?.scan
+        ? concerns(data, { jobId: page.scan.jobId, libraryId: library.id })
+        : page?.transfer != null,
+  );
 
   let cancelling = $state(false);
 
@@ -430,8 +447,9 @@
         <span class="mono path">{library.source}</span>
         {#if page?.scannedAt}
           <span aria-hidden="true">·</span>
-          <span>{t('web.library.scanned', { date: formatDate(page.scannedAt, locale.value) })}</span
-          >
+          <span>
+            {t('web.library.scanned', { date: formatDate(page.scannedAt, locale.value) })}
+          </span>
         {:else if page}
           <span aria-hidden="true">·</span>
           <span>{t('web.library.never')}</span>
@@ -453,18 +471,25 @@
       {/if}
     </button>
     {#if page?.scan}
-      <button type="button" class="btn" disabled={cancelling} onclick={() => void cancelScan()}
-        >{t('web.library.scan.cancel')}</button
-      >
+      <button type="button" class="btn" disabled={cancelling} onclick={() => void cancelScan()}>
+        {t('web.library.scan.cancel')}
+      </button>
     {/if}
   </div>
 
   {#if lastScanFailed(library)}
     <p class="alert alert-danger" role="alert">
       {t('web.library.failed', { name: library.name })}
-      <Link href={library.lastScan ? `/history/${library.lastScan.jobId}` : '/history'}
-        >{t('web.library.failed.link')}</Link
-      >
+      <Link href={library.lastScan ? `/history/${library.lastScan.jobId}` : '/history'}>
+        {t('web.library.failed.link')}
+      </Link>
+    </p>
+  {/if}
+
+  {#if !library.scanning && library.lastScan && library.lastScan.status === 'done' && library.lastScan.leftOut > 0}
+    <p class="alert alert-info" role="note">
+      {t('web.library.left-out', { name: library.name, count: library.lastScan.leftOut })}
+      <Link href={`/history/${library.lastScan.jobId}`}>{t('web.library.left-out.link')}</Link>
     </p>
   {/if}
 
@@ -556,8 +581,9 @@
       <p class="card muted empty">
         {filtered ? t('web.library.empty.filtered') : t('web.library.empty')}
         {#if filtered}
-          <button type="button" class="btn" onclick={reset}>{t('web.library.filters.clear')}</button
-          >
+          <button type="button" class="btn" onclick={reset}>
+            {t('web.library.filters.clear')}
+          </button>
         {/if}
       </p>
     {:else}
@@ -683,40 +709,46 @@
                       {episodeLabel(item.season, item.episode, item.episodeEnd)}
                     </button>
                     {#if runs.running(item.id) || item.versions.some( (version) => runs.running(version.id) )}<span
-                        class="chip chip-neutral">{t('web.library.run.running')}</span
-                      >{:else if validations.running(item.entryId)}<span class="chip chip-neutral"
-                        >{t('web.queue.validating')}</span
-                      >{:else if validations.failure(item.entryId)}<span
+                        class="chip chip-neutral"
+                      >
+                        {t('web.library.run.running')}
+                      </span>{:else if validations.running(item.entryId)}<span
+                        class="chip chip-neutral"
+                      >
+                        {t('web.queue.validating')}
+                      </span>{:else if validations.failure(item.entryId)}<span
                         class="chip chip-danger"
-                        role="alert">{messageOf(t, validations.failure(item.entryId)?.error)}</span
-                      >{:else if item.state !== 'ok'}<span class="chip {STATE_CHIP[item.state]}"
-                        >{t(`web.library.state.${item.state}`)}</span
-                      >{/if}
+                        role="alert"
+                      >
+                        {messageOf(t, validations.failure(item.entryId)?.error)}
+                      </span>{:else if item.state !== 'ok'}<span
+                        class="chip {STATE_CHIP[item.state]}"
+                      >
+                        {t(`web.library.state.${item.state}`)}
+                      </span>{/if}
                   </td>
                   <td>{item.year ?? ''}</td>
                   <td><VersionBadges versions={item.versions} /></td>
-                  {#if page.library.writes.nfo}<td class="mark"><Presence value={item.nfo} /></td
-                    >{/if}
+                  {#if page.library.writes.nfo}<td class="mark">
+                      <Presence value={item.nfo} />
+                    </td>{/if}
                   {#if page.library.writes.artwork}
-                    <td class="mark"
-                      ><Presence
+                    <td class="mark">
+                      <Presence
                         value={item.poster}
                         unavailable={item.unavailable.includes('poster')}
-                      /></td
-                    >
-                    <td class="mark"
-                      ><Presence
+                      />
+                    </td>
+                    <td class="mark">
+                      <Presence
                         value={item.fanart}
                         unavailable={item.unavailable.includes('fanart')}
-                      /></td
-                    >
+                      />
+                    </td>
                   {/if}
-                  {#if page.library.writes.logo}<td class="mark"
-                      ><Presence
-                        value={item.logo}
-                        unavailable={item.unavailable.includes('logo')}
-                      /></td
-                    >{/if}
+                  {#if page.library.writes.logo}<td class="mark">
+                      <Presence value={item.logo} unavailable={item.unavailable.includes('logo')} />
+                    </td>{/if}
                 </tr>
               {/each}
             </tbody>
@@ -730,8 +762,10 @@
                 onclick={() => {
                   limit += PAGE_SIZE;
                   void load();
-                }}>{t('web.library.more', { shown: page.items.length, total: page.total })}</button
+                }}
               >
+                {t('web.library.more', { shown: page.items.length, total: page.total })}
+              </button>
             {/key}
           {/if}
         </div>

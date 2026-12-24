@@ -7,6 +7,7 @@ import {
   statSync,
   writeSync,
 } from 'node:fs';
+import { PRIVATE_DIRECTORY, PRIVATE_FILE, restrictAccess } from '@kinoshelf/core';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -28,6 +29,7 @@ export const LOG_COMPONENTS = [
   'notify',
   'collections',
   'maintenance',
+  'auth',
 ] as const;
 export type LogComponent = (typeof LOG_COMPONENTS)[number];
 
@@ -54,6 +56,8 @@ export interface LogQuery {
   readonly limit: number;
   /** Counts the lines newer than this one, for a view that holds still while lines arrive. */
   readonly after?: number;
+  /** Only the lines older than this one: the page after the one that ends at this `seq`. */
+  readonly before?: number;
 }
 
 export interface LogPage {
@@ -61,11 +65,60 @@ export interface LogPage {
   readonly entries: readonly LogEntry[];
   /** Matching lines newer than `after`: 0 without it. */
   readonly newer: number;
+  /** Every matching line held, whatever `limit` and `before`: what "X of Y" counts against. */
+  readonly total: number;
+  /** Matching lines older than the oldest one returned: what "Show older lines" can still reach. */
+  readonly older: number;
   readonly kept: number;
   /** The oldest line kept, when there is one. */
   readonly since: string | null;
   /** What the files hold on the disk; 0 when no folder is set. */
   readonly fileBytes: number;
+}
+
+/** A line longer than this is shortened before it is kept: one huge value must not fill the 5000 lines' memory. */
+export const MAX_LINE_BYTES = 8 * 1024;
+/** What a single text field may keep of itself once its line is too long. */
+const MAX_FIELD_CHARS = 2000;
+
+/**
+ * Keeps a line a valid JSON line: the long text fields are cut (`…` marks it), and a line that is
+ * still too long, or no JSON at all, is replaced by its message alone. Cutting the raw text would
+ * leave something the page could not parse.
+ */
+export function clampLine(line: string): string {
+  if (line.length <= MAX_LINE_BYTES) {
+    return line;
+  }
+  let object: Record<string, unknown> | undefined;
+  try {
+    const parsed: unknown = JSON.parse(line);
+    object =
+      typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : undefined;
+  } catch {
+    object = undefined;
+  }
+  const cut = (value: unknown): unknown =>
+    typeof value === 'string' && value.length > MAX_FIELD_CHARS
+      ? `${value.slice(0, MAX_FIELD_CHARS)}…`
+      : value;
+  if (object !== undefined) {
+    const shortened = JSON.stringify(
+      Object.fromEntries(Object.entries(object).map(([key, value]) => [key, cut(value)])),
+    );
+    if (shortened.length <= MAX_LINE_BYTES) {
+      return shortened;
+    }
+  }
+  return JSON.stringify({
+    time: typeof object?.time === 'string' ? object.time : new Date().toISOString(),
+    level: object?.level ?? 40,
+    component: object?.component,
+    msg: cut(typeof object?.msg === 'string' ? object.msg : line),
+    truncated: true,
+  });
 }
 
 export interface LogStoreOptions {
@@ -176,7 +229,7 @@ export class LogStore {
     if (!directory) {
       return;
     }
-    mkdirSync(directory, { recursive: true });
+    mkdirSync(directory, { recursive: true, mode: PRIVATE_DIRECTORY });
     for (const line of await this.lastLines()) {
       this.keep(line);
     }
@@ -185,7 +238,7 @@ export class LogStore {
 
   /** Pino's destination: one call per line, which ends with a newline. */
   write(chunk: string): void {
-    const line = scrub(chunk.replace(/\n$/, ''), this.options.secrets?.() ?? []);
+    const line = clampLine(scrub(chunk.replace(/\n$/, ''), this.options.secrets?.() ?? []));
     this.options.echo?.(line);
     if (this.keep(line)) {
       this.append(`${line}\n`);
@@ -223,12 +276,15 @@ export class LogStore {
       return true;
     });
     const after = query.after;
+    const before = query.before;
+    const candidates =
+      before === undefined ? matching : matching.filter(({ entry }) => entry.seq < before);
+    const shown = candidates.slice(-query.limit);
     return {
-      entries: matching
-        .slice(-query.limit)
-        .reverse()
-        .map(({ entry }) => entry),
+      entries: shown.map(({ entry }) => entry).reverse(),
       newer: after === undefined ? 0 : matching.filter(({ entry }) => entry.seq > after).length,
+      total: matching.length,
+      older: candidates.length - shown.length,
       kept: this.entries.length,
       since: this.entries[0]?.entry.time ?? null,
       fileBytes: this.fileBytes(),
@@ -346,7 +402,11 @@ export class LogStore {
     // Written with `writeSync` on the descriptor: a line is short, and Node 26.13's `createWriteStream({ fd })`
     // crashes the process (`h.writev is not a function`) as soon as two writes are buffered.
     try {
-      this.fd = openSync(path, 'a');
+      this.fd = openSync(path, 'a', PRIVATE_FILE);
+      // The ones a previous version made, and the rotated ones, are closed as well.
+      for (const file of [path, ...this.paths()]) {
+        restrictAccess(file);
+      }
     } catch (error) {
       process.stderr.write(`Cannot open the log file: ${(error as Error).message}\n`);
     }

@@ -337,6 +337,58 @@ export const SERVER_MIGRATIONS: readonly { readonly name: string; readonly sql: 
       );
     `,
   },
+  {
+    // The videos an analysis left out for being far smaller than their siblings (a sample with a
+    // plain name), as a JSON list, so the job's page can say what it did not read. Forgotten with
+    // the job.
+    name: 'server:005-skipped-videos',
+    sql: `
+      ALTER TABLE jobs ADD COLUMN skipped TEXT;
+    `,
+  },
+  {
+    // The owner's account, always id 1 (a base that never signed in has it too), so a session says
+    // whose it is and a sign-in through an identity provider has someone to link to. One identity
+    // per account for now (`UNIQUE (account_id)`): several comes with multiple accounts.
+    name: 'server:006-accounts',
+    sql: `
+      CREATE TABLE accounts (
+        id INTEGER PRIMARY KEY,
+        created_at TEXT NOT NULL
+      );
+      INSERT INTO accounts (id, created_at) VALUES (1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+
+      CREATE TABLE account_identities (
+        account_id INTEGER NOT NULL UNIQUE REFERENCES accounts(id) ON DELETE CASCADE,
+        issuer TEXT NOT NULL,
+        claim TEXT NOT NULL,
+        value TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        linked_at TEXT NOT NULL,
+        UNIQUE (issuer, claim, value)
+      );
+
+      ALTER TABLE sessions ADD COLUMN account_id INTEGER REFERENCES accounts(id);
+      ALTER TABLE sessions ADD COLUMN method TEXT NOT NULL DEFAULT 'key';
+      UPDATE sessions SET account_id = 1;
+    `,
+  },
+  {
+    // Episodes the owner accepted although TMDB does not list them (a numbering of its own, a
+    // season it lacks): matched as if they existed. Per series, whatever the library or arrival
+    // folder they come in by. `episode` -1 stands for the whole season (one TMDB lacks entirely,
+    // so the episodes that come later are covered too).
+    name: 'server:007-episode-acks',
+    sql: `
+      CREATE TABLE episode_acks (
+        tmdb_id INTEGER NOT NULL,
+        season INTEGER NOT NULL,
+        episode INTEGER NOT NULL,
+        at TEXT NOT NULL,
+        PRIMARY KEY (tmdb_id, season, episode)
+      );
+    `,
+  },
 ];
 
 /** Opens the single SQLite file of the config directory, shared with the CLI and the cache. */

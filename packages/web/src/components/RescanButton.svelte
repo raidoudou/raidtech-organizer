@@ -45,7 +45,7 @@
 </script>
 
 {#if path !== undefined}
-  <Tip text={t('web.library.rescan.hint')}>
+  <Tip help={!compact} text={t('web.library.rescan.hint')}>
     {#snippet children(describedby)}
       <button
         type="button"
@@ -53,8 +53,10 @@
         class:compact
         disabled={starting}
         aria-describedby={describedby}
-        onclick={() => void start()}>{t('web.library.rescan')}</button
+        onclick={() => void start()}
       >
+        {t('web.library.rescan')}
+      </button>
     {/snippet}
   </Tip>
   {#if failure !== undefined}

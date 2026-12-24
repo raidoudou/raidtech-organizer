@@ -32,6 +32,14 @@ export interface ImagesPresent {
   readonly logo: boolean;
 }
 
+/** What the disk holds of an item, read apart from its page (`GET …/items/{id}/presence`). */
+export interface ItemPresence {
+  /** Which images are on the disk; `null` when they cannot be changed (no image written, no folder). */
+  readonly images: ImagesPresent | null;
+  /** The NFO files the profile expects for the work, and whether each is on the disk. */
+  readonly nfoFiles: readonly { readonly path: string; readonly present: boolean }[];
+}
+
 export interface LibraryItem {
   readonly id: string;
   readonly path: string;
@@ -97,6 +105,13 @@ export interface Version {
   readonly subtitles?: readonly ExternalSubtitle[];
 }
 
+/** The files of an item as `ffprobe` reads them now, with their subtitles (`GET …/items/{id}/files`). */
+export interface ItemFiles {
+  readonly file: ProbedFile | null;
+  /** The files of the work (an episode: itself alone), each with what `ffprobe` read of it. */
+  readonly versions: readonly Version[];
+}
+
 /** An entry of a list: a movie is one, with a version per file; its state is the worst of them. */
 export interface ListedItem extends LibraryItem {
   readonly versions: readonly Version[];
@@ -115,13 +130,6 @@ export interface ItemDetail extends LibraryItem {
   readonly posterPath: string | null;
   readonly backdropPath: string | null;
   readonly logoPath: string | null;
-  /** Which images are on the disk; `null` when they cannot be changed (no image written, no folder). */
-  readonly images: ImagesPresent | null;
-  readonly file: ProbedFile | null;
-  /** The files of the work (an episode: itself alone), each with what `ffprobe` read of it. */
-  readonly versions: readonly Version[];
-  /** The NFO files the profile expects for the work, and whether each is on the disk. */
-  readonly nfoFiles: readonly { readonly path: string; readonly present: boolean }[];
   /** A movie of a library that writes NFO: its collection and what can be chosen; else `null`. */
   readonly collectionChoice: CollectionDetail | null;
 }
@@ -137,6 +145,8 @@ export interface ScanProgress {
 
 /** Where a transfer is: files settled out of the files it goes through. */
 export interface TransferProgress {
+  /** `library`: the files are settled and the library's rows are being written. */
+  readonly phase: 'files' | 'library';
   readonly done: number;
   readonly total: number;
   readonly current: string | null;
@@ -315,7 +325,6 @@ export interface ShowDetail {
   readonly posterPath: string | null;
   readonly backdropPath: string | null;
   readonly logoPath: string | null;
-  readonly images: ImagesPresent | null;
   readonly status: string | null;
   /** `false` when TMDB could not be asked: only the files are listed, nothing is missing. */
   readonly determined: boolean;
@@ -460,7 +469,7 @@ export interface VersionRequest {
   readonly screenSize?: string;
 }
 
-const versionBody = (version: VersionRequest | undefined) =>
+export const versionBody = (version: VersionRequest | undefined) =>
   version === undefined
     ? {}
     : {
@@ -595,17 +604,6 @@ export async function inChunks<
 }
 
 export const libraryItems = {
-  preview: (libraryId: string, items: readonly string[], version?: VersionRequest) =>
-    api.post<RunReport>(`/api/libraries/${libraryId}/execute`, {
-      items,
-      dryRun: true,
-      ...versionBody(version),
-    }),
-  run: (libraryId: string, items: readonly string[], version?: VersionRequest) =>
-    api.post<{ skipped: readonly string[] }>(`/api/libraries/${libraryId}/execute`, {
-      items,
-      ...versionBody(version),
-    }),
   page: (libraryId: string, query: ItemsQuery) =>
     inChunks(query.limit, (limit, offset) =>
       api.get<ItemsPage>(itemsUrl(libraryId, { ...query, limit, offset })),
@@ -625,6 +623,17 @@ export const libraryItems = {
   },
   detail: (libraryId: string, itemId: string) =>
     api.get<ItemDetail>(`/api/libraries/${libraryId}/items/${itemId}`),
+  /** The files and what ffprobe reads of them, apart from the page: a probe can last. */
+  itemFiles: (libraryId: string, itemId: string, signal?: AbortSignal) =>
+    api.get<ItemFiles>(`/api/libraries/${libraryId}/items/${itemId}/files`, signal),
+  /** The disk is read apart from the page, so a page left before the answer drops it. */
+  itemPresence: (libraryId: string, itemId: string, signal?: AbortSignal) =>
+    api.get<ItemPresence>(`/api/libraries/${libraryId}/items/${itemId}/presence`, signal),
+  showPresence: (libraryId: string, tmdbId: number, signal?: AbortSignal) =>
+    api.get<{ readonly images: ImagesPresent | null }>(
+      `/api/libraries/${libraryId}/shows/${tmdbId}/presence`,
+      signal,
+    ),
   /** Where a scan is, without the counts and the page around it. */
   scan: (jobId: string) =>
     api.get<{

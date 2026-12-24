@@ -15,6 +15,11 @@ const LABELS: Readonly<Record<string, MessageKey>> = {
   'imdb-nfo': 'web.activity.task.imdb-nfo',
   'empty-replaced': 'web.activity.task.empty-replaced',
   'send-collections': 'web.activity.task.send-collections',
+  'write-collections': 'web.activity.task.write-collections',
+  'regenerate-nfo': 'web.activity.task.regenerate-nfo',
+  'regenerate-nfo-check': 'web.activity.task.regenerate-nfo-check',
+  'plan-library': 'web.activity.task.plan-library',
+  'plan-library-check': 'web.activity.task.plan-library-check',
   'adopt-collections': 'web.activity.task.adopt-collections',
   transfer: 'web.activity.task.transfer',
   reevaluate: 'web.activity.task.reevaluate',
@@ -32,6 +37,12 @@ const PHASES: Readonly<Record<string, MessageKey>> = {
   read: 'web.library.progress.read',
   identify: 'web.library.progress.identify',
   plan: 'web.library.progress.plan',
+  // Transfers and undos: the files are settled, the library's rows are being written.
+  library: 'web.library.progress.library',
+  // A validation reads the metadata, then the files, then saves the choice.
+  'match-metadata': 'web.queue.validating.metadata',
+  'match-files': 'web.queue.validating.reading',
+  'match-saving': 'web.queue.validating.saving',
 };
 
 /** What a running scan is doing, when the task says. */
@@ -107,4 +118,10 @@ export function grouped(tasks: readonly ActivityTask[]): ActivityRow[] {
     }
   }
   return rows.map(({ task, ids }) => ({ task, ids, count: ids.length }));
+}
+
+/** The tasks of an `activity` event (`{ tasks }`), or `undefined` when the data is not that. */
+export function tasksOf(data: unknown): ActivityTask[] | undefined {
+  const tasks = (data as { tasks?: unknown } | null | undefined)?.tasks;
+  return Array.isArray(tasks) ? (tasks as ActivityTask[]) : undefined;
 }
